@@ -93,6 +93,7 @@ class AnchorPlayer(BaseModel):
 class AnchorFrame(BaseModel):
     frame: int
     ball: Point | None
+    holder: str | None
     players: list[AnchorPlayer]
 
 
