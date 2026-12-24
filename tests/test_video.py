@@ -90,7 +90,11 @@ def rotated(tmp_path_factory: pytest.TempPathFactory) -> Path:
         return img
 
     path = write(tmp_path_factory.mktemp("v") / "rotated.mp4", [i / 30 for i in range(5)], corner)
-    # PyAV cannot write the flag, so patch the track header's display matrix.
+    return turn(path)
+
+
+def turn(path: Path) -> Path:
+    """Set the 90 degree display flag. PyAV cannot write it, so patch the track header's matrix."""
     data = path.read_bytes()
     upright = struct.pack(">9i", 1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30)
     turned = struct.pack(">9i", 0, 1 << 16, 0, -(1 << 16), 0, 0, 0, 0, 1 << 30)
@@ -196,3 +200,53 @@ def test_rotated_video_is_turned_upright(rotated: Path, tmp_path: Path) -> None:
         assert img.shape == (640, 360, 3)
         # Turned a quarter clockwise, the stored top-left corner ends up top-right.
         assert img[50, 310].mean() > 200 and img[50, 50].mean() < 50
+
+
+def solid(path: Path, yuv: tuple[int, int, int], full: bool) -> Path:
+    """One colour, given as raw YUV values: full range, or limited range tagged BT.709."""
+    with av.open(str(path), "w") as out:
+        video = out.add_stream("libx264", rate=30)
+        context = video.codec_context
+        context.width, context.height = 1440, 1080
+        context.pix_fmt = "yuvj420p" if full else "yuv420p"
+        if full:
+            context.color_range = 2
+        else:
+            context.colorspace = context.color_primaries = context.color_trc = 1
+        for i in range(2):
+            frame = av.VideoFrame(1440, 1080, context.pix_fmt)
+            for plane, value in zip(frame.planes, yuv, strict=True):
+                np.frombuffer(plane, np.uint8)[:] = value
+            frame.pts = i
+            out.mux(video.encode(frame))
+        out.mux(video.encode(None))
+    return path
+
+
+def shown(path: Path) -> list[float]:
+    """The RGB a player shows: the stored YUV read the way the file's own tags say."""
+    with av.open(str(path)) as video:
+        context = video.streams.video[0].codec_context
+        frame = next(video.decode(video=0))
+        y, u, v = (float(np.median(np.frombuffer(p, np.uint8))) for p in frame.planes)
+        kr, kb = (0.2126, 0.0722) if context.colorspace == 1 else (0.299, 0.114)
+        if context.color_range == 2:
+            luma, cb, cr = y, u - 128, v - 128
+        else:
+            luma, cb, cr = (y - 16) * 255 / 219, (u - 128) * 255 / 224, (v - 128) * 255 / 224
+    r, b = luma + 2 * (1 - kr) * cr, luma + 2 * (1 - kb) * cb
+    return [r, (luma - kr * r - kb * b) / (1 - kr - kb), b]
+
+
+@pytest.mark.parametrize("rotate", [False, True], ids=["upright", "rotated"])
+@pytest.mark.parametrize(
+    "yuv, full", [((148, 85, 53), False), ((154, 75, 39), True)], ids=["bt709", "full"]
+)
+def test_browser_copy_keeps_the_colour(
+    tmp_path: Path, yuv: tuple[int, int, int], full: bool, rotate: bool
+) -> None:
+    src = solid(tmp_path / "s.mp4", yuv, full)
+    if rotate:
+        turn(src)
+    browser_copy(src, tmp_path / "c.mp4")
+    assert shown(tmp_path / "c.mp4") == pytest.approx(shown(src), abs=3)

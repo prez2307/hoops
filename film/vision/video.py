@@ -84,6 +84,20 @@ def _turn(image: npt.NDArray[Any], rotation: int) -> Image:
     return np.ascontiguousarray(np.rot90(image, rotation // 90), dtype=np.uint8)
 
 
+def _turn_yuv(frame: av.VideoFrame, rotation: int) -> av.VideoFrame:
+    """_turn for a yuv420p frame, plane by plane: a trip through RGB would shift the colours."""
+    width, height = frame.width, frame.height
+    if rotation % 180:
+        width, height = height, width
+    turned = av.VideoFrame(width, height, "yuv420p")
+    for source, target in zip(frame.planes, turned.planes, strict=True):
+        # Rows are padded to line_size, so cut the padding off on both sides.
+        old = np.frombuffer(source, np.uint8).reshape(source.height, source.line_size)
+        new = np.frombuffer(target, np.uint8).reshape(target.height, target.line_size)
+        new[:, : target.width] = _turn(old[:, : source.width], rotation)
+    return turned
+
+
 def _first_frame(path: Path) -> av.VideoFrame:
     with av.open(str(path)) as container:
         return next(container.decode(video=0))
@@ -168,6 +182,9 @@ def browser_copy(src: Path, dst: Path) -> None:
         encoder.colorspace = video.codec_context.colorspace
         encoder.color_primaries = video.codec_context.color_primaries
         encoder.color_trc = video.codec_context.color_trc
+        # Full-range sources keep their values, so the copy must say they are full range.
+        color_range = first.color_range
+        encoder.color_range = color_range
 
         sound = source.streams.audio[0] if source.streams.audio else None
         # AAC is copied untouched, anything else is re-encoded so browsers can play it.
@@ -201,11 +218,15 @@ def browser_copy(src: Path, dst: Path) -> None:
                 if stamp is None or (last is not None and stamp <= last):
                     continue
                 last = stamp
+                small = frame.reformat(
+                    width,
+                    height,
+                    "yuv420p",
+                    src_color_range=color_range,
+                    dst_color_range=color_range,
+                )
                 if rotation:
-                    image = frame.reformat(width, height, "bgr24").to_ndarray()
-                    small = av.VideoFrame.from_ndarray(_turn(image, rotation), format="bgr24")
-                else:
-                    small = frame.reformat(width, height, "yuv420p")
+                    small = _turn_yuv(small, rotation)
                 small.pts, small.time_base = stamp, video.time_base
                 small.pict_type = 0  # let the encoder choose its own keyframes
                 out.mux(copy.encode(small))
