@@ -42,6 +42,9 @@ FOLLOW_CONF = 0.3  # a weaker find does not say where to look next
 
 # How often each model runs at most, per second of video.
 RATES = {"ball": 30, "people": 15, "details": 2, "ankles": 5}
+# Seconds a frame may come before its model's next run and still be used, since timestamps are
+# rounded and phones are uneven. Under half a 60 fps frame, so the frame before is not taken.
+EARLY = 0.008
 
 Point = tuple[float, float]
 Ankles = tuple[Point, Point, float]  # left, right, how sure the model is of the less sure one
@@ -189,20 +192,17 @@ class Detector:
 def detect_chunk(detector: Detector, path: Path, start_s: float, end_s: float) -> Iterator[Seen]:
     """The frames of start_s <= time < end_s that any model ran on, decoded once, each model at
     its own rate."""
-    done = dict.fromkeys(RATES, -1)
+    next_run = dict.fromkeys(RATES, start_s)
     near: Point | None = None
     refresh = False
     for t, frame in frames(path, start_s, end_s):
         due = set()
         for name, rate in RATES.items():
-            # How early, in ticks, a frame may be and still take the next one: timestamps are
-            # not exact fractions. The ball gets more, so a 30 fps phone video with uneven
-            # times is still searched on every frame.
-            slack = 0.25 if name == "ball" else 0.01
-            tick = int((t - start_s) * rate + slack)
-            if tick > done[name]:
-                done[name] = tick
+            if t >= next_run[name] - EARLY:
                 due.add(name)
+                # One step per run keeps the average at the rate. Never behind this frame, so
+                # a gap in the video is not followed by a burst of runs.
+                next_run[name] = max(next_run[name] + 1 / rate, t)
         if not due:
             continue
         # Search everywhere now and then, so a false ball cannot hold the crop. The ball may

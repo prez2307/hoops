@@ -246,6 +246,38 @@ def test_every_frame_of_a_30_fps_phone_video_is_searched(monkeypatch: pytest.Mon
     assert [s.t for s in seen if s.ball is not None] == times
 
 
+class Stub:
+    """A detector that finds nothing, for counting runs over a long video."""
+
+    def ball(self, *_: Any, **__: Any) -> list[Box]:
+        return []
+
+    people = details = ankles = ball
+
+
+@pytest.mark.parametrize("per_second", [None, 1000, 600])  # what timestamps are rounded to
+@pytest.mark.parametrize("fps", [24, 25, 30000 / 1001, 30, 60000 / 1001, 60, 120])
+def test_rates_hold_wherever_the_frames_fall(
+    monkeypatch: pytest.MonkeyPatch, fps: float, per_second: int | None
+) -> None:
+    frame = picture()
+    for offset in (0, 0.01, 0.25, 0.5, 0.75, 0.76, 0.77, 0.99):  # of a frame, after the start
+        times = [(i + offset) / fps for i in range(round(60 * fps))]
+        if per_second:
+            times = [round(t * per_second) / per_second for t in times]
+        monkeypatch.setattr(detect, "frames", lambda *_, times=times: ((t, frame) for t in times))
+        seen = list(detect_chunk(Stub(), Path("game.mp4"), 0.0, 61.0))  # type: ignore[arg-type]
+
+        searched = [s.t for s in seen if s.ball is not None]
+        if fps <= 30:
+            assert searched == times, offset
+        else:
+            assert 1795 <= len(searched) <= 1801, offset  # 30 a second, and the first frame
+        for name, rate in (("people", 15), ("details", 2), ("ankles", 5)):
+            runs = sum(getattr(s, name) is not None for s in seen)
+            assert abs(runs - 60 * rate) <= 1, (offset, name)
+
+
 def test_a_frame_without_a_ball_search_says_so_and_keeps_the_place(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -257,12 +289,12 @@ def test_a_frame_without_a_ball_search_says_so_and_keeps_the_place(
         return search(self, frame, near, everywhere)
 
     monkeypatch.setattr(Detector, "ball", spy)
-    # 0.0667 is due for people but shares 0.06's ball tick; so does the pair around 0.5 for details.
-    seen = clip(monkeypatch, [0.0, 0.06, 0.0667, 0.1, 0.493, 0.497, 0.54])
-    assert [s.ball is None for s in seen] == [False, False, True, False, False, True, False]
-    assert seen[2].people is not None and seen[5].details is not None
+    # After the gap the ball catches up on 0.48 and 0.485, so at 0.495 only the details are due.
+    seen = clip(monkeypatch, [0.0, 0.48, 0.485, 0.495, 0.54])
+    assert [s.ball is None for s in seen] == [False, False, False, True, False]
+    assert seen[3].details is not None
     # The place found before is kept, and a refresh that fell between searches is not lost.
-    assert searches == [(False, True), (True, False), (True, False), (True, False), (True, True)]
+    assert searches == [(False, True), (True, False), (True, False), (True, True)]
 
 
 def test_providers_prefer_directml_then_coreml(monkeypatch: pytest.MonkeyPatch) -> None:
