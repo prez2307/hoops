@@ -2,13 +2,8 @@
 
 from dataclasses import replace
 
-from film.domain.events import (
-    ShotAnswer,
-    apply_check,
-    doubtful,
-    find_events,
-    reconcile,
-)
+from film.domain.checks import ShotAnswer, apply_check, doubtful, reconcile
+from film.domain.events import find_events
 from film.domain.possessions import possessions
 from film.domain.types import BallPoint, BallState, Event, Position, Side, Track
 from tests.play import load
@@ -199,12 +194,26 @@ def test_shooting_at_the_other_teams_usual_basket_is_doubtful() -> None:
 
 
 def test_ends_swap_after_a_long_break() -> None:
-    ball = Ball(stand({1: (15, 15), 3: (70, 30)}, until=700))
+    people = stand({1: (15, 15), 3: (70, 30)}, until=700)
+    for track, spot in ((1, (69.0, 15.0)), (3, (15.0, 30.0))):  # they trade ends
+        people[track] = [
+            replace(p, x=spot[0], y=spot[1]) if p.t > 300 else p for p in people[track]
+        ]
+    ball = Ball(people)
     ball.hold(1, 1).shoot(LEFT, make=True).hold(3, 1).shoot(RIGHT, make=True)
     ball.n += 6000  # half-time
-    ball.hold(3, 1).shoot(LEFT, make=True)
-    last = [e for e in run(ball) if e.type == "shot"][-1]
-    assert last.side == "away" and last.value == 3  # still judged, just on the new end
+
+    def late(track: int) -> None:
+        p = people[track][-1]
+        for _ in range(10):
+            ball.add(p.x, p.y, 3.5, "held", track)
+
+    late(3)
+    ball.shoot(LEFT, make=True)
+    late(1)
+    ball.shoot(RIGHT, make=True)
+    second = [e for e in run(ball) if e.type == "shot" and e.t > 300]
+    assert [(e.side, doubtful(e)) for e in second] == [("away", None), ("home", None)]
 
 
 FT_SPOTS: dict[int, Spot] = {1: (19, 25), 2: (8, 32.5), 3: (8, 17.5), 4: (12, 32.5)}
@@ -321,3 +330,139 @@ def test_two_quick_shots_match_one_each() -> None:
 def test_foul_only_astra_saw_is_kept_for_a_second_look() -> None:
     (foul,) = reconcile([], [ev(4, "whistle", track=None, confidence=0.9)])
     assert foul.type == "whistle" and doubtful(foul)
+
+
+def shot_of(events: list[Event]) -> Event:
+    return next(e for e in events if e.type == "shot")
+
+
+def unsure(event: Event) -> bool:
+    return event.confidence < 0.8 and doubtful(event) is not None
+
+
+def test_a_clean_catch_and_shoot_is_sure() -> None:
+    ball = Ball(stand(FLOOR)).hold(2, 1).fly((15, 15, 3.5)).hold(1, 0.5).shoot(LEFT, make=True)
+    shot = shot_of(run(ball))
+    assert (shot.track, shot.result, shot.confidence, doubtful(shot)) == (1, "make", 0.8, None)
+
+
+def test_a_quick_touch_after_a_pass_makes_the_shooter_doubtful() -> None:
+    ball = Ball(stand(FLOOR)).hold(1, 1).fly((22, 32, 6)).hold(2, 0.1).shoot(LEFT, make=True)
+    assert unsure(shot_of(run(ball)))
+
+
+def test_a_tip_in_is_not_a_sure_make_for_the_first_shooter() -> None:
+    ball = Ball(stand(FLOOR)).hold(1, 1).fly((5.25, 26.8, 11), "shot", 1.0, arc=3.0)
+    ball.add(5.25, 26.8, 10.5, "held", 2)
+    ball.fly((5.25, 25, 11), "shot", 0.2).fly((5.25, 25, 8), "shot", 0.2)
+    assert unsure(shot_of(run(ball)))
+
+
+def test_make_nobody_saw_is_doubtful() -> None:
+    ball = Ball(stand({1: (30, 25), 3: (12, 24)})).hold(1, 1)
+    ball.fly((5.25, 25, 11), "shot", 1.6, arc=3.0).fly((5.25, 25, 8), "shot", 0.2).hold(3, 1)
+    ball.points = [replace(b, seen=False) if 2.3 <= b.t <= 3.0 else b for b in ball.points]
+    shot = shot_of(run(ball))
+    assert (shot.result, shot.value) == ("make", 3) and unsure(shot)
+
+
+def test_a_possible_free_throw_within_the_error_is_doubtful() -> None:
+    ball = Ball(stand({1: (21.6, 25)}, err=2.5)).hold(1, 2).shoot(LEFT, make=True)
+    assert unsure(shot_of(run(ball)))
+
+
+def test_shooter_unseen_at_release_is_doubtful() -> None:
+    people = stand(FLOOR)
+    people[1] = [replace(p, seen=p.t < 2) for p in people[1]]
+    ball = Ball(people).hold(1, 3).shoot(LEFT, make=True)
+    assert unsure(shot_of(run(ball)))
+
+
+def test_receiver_unseen_makes_the_pass_doubtful() -> None:
+    people = stand({1: (20, 20), 2: (20, 35)})
+    people[2] = [replace(p, seen=False) for p in people[2]]
+    ball = Ball(people).hold(1, 1).fly((20, 35, 3.5)).hold(2, 1)
+    assert unsure(run(ball)[0])
+
+
+def test_close_range_strip_is_a_doubtful_steal() -> None:
+    ball = Ball(stand({1: (15, 15), 3: (18, 15)})).hold(1, 1).hold(3, 3)
+    events = run(ball)
+    assert [(e.type, e.track) for e in events] == [("steal", 3)] and unsure(events[0])
+    result = possessions(events, ball.people, ball.points)
+    assert [p.offense for p in result] == ["home", "away"]
+
+
+def test_different_receivers_are_not_agreement() -> None:
+    rule = replace(ev(1, "pass"), to_track=2)
+    (merged,) = reconcile([rule], [replace(rule, to_track=4)])
+    assert merged.to_track == 2 and unsure(merged)
+
+
+def test_a_new_shooter_drops_the_old_spot() -> None:
+    shot = ev(1, x=15, y=15, confidence=0.4)
+    after = apply_check(shot, ShotAnswer("B", True, 2, None, True), {"B": TRACKS[2]})
+    assert (after.track, after.x, after.y) == (3, None, None)
+
+
+def test_a_pass_check_takes_passer_and_receiver() -> None:
+    letters = {"A": TRACKS[0], "B": TRACKS[1]}
+    pass_ = replace(ev(1, "pass", track=2, x=1, y=1, confidence=0.4), to_track=1)
+    after = apply_check(pass_, ShotAnswer("B", None, None, "A", True), letters)
+    assert (after.status, after.track, after.to_track, after.x) == ("rewatched", 1, 2, None)
+    for shooter, passer in (("B", None), (None, "A"), ("A", "A"), ("B", "Z")):
+        answer = ShotAnswer(shooter, None, None, passer, True)
+        assert apply_check(pass_, answer, letters).status == "needs_review"
+
+
+def test_turnover_after_a_free_throw_is_its_own_possession() -> None:
+    events = [
+        ev(1, result="make", value=1, i=1),
+        ev(3, "turnover", "away", i=2),
+        ev(5, "pass", i=3),
+    ]
+    result = possessions(events, {}, [])
+    assert [(p.offense, p.result) for p in result] == [
+        ("home", "make"),
+        ("away", "turnover"),
+        ("home", None),
+    ]
+
+
+def test_steal_and_its_turnover_count_once() -> None:
+    events = [ev(1, "pass", "away", i=1), ev(3, "steal", i=2), ev(3.5, "turnover", "away", i=3)]
+    result = possessions(events, {}, [])
+    assert [(p.offense, p.result, p.event_ids) for p in result] == [
+        ("away", "turnover", [1, 3]),
+        ("home", None, [2]),
+    ]
+
+
+def test_bonus_free_throw_stays_in_the_possession() -> None:
+    events = [
+        ev(1, result="make", value=2, i=1),
+        ev(8, result="miss", value=1, i=2),
+        ev(10, "rebound", "away", i=3),
+    ]
+    result = possessions(events, {}, [])
+    assert [(p.offense, p.result, p.event_ids) for p in result] == [
+        ("home", "make", [1, 2]),
+        ("away", None, [3]),
+    ]
+
+
+def test_fixed_logged_event_takes_the_rules_id() -> None:
+    (merged,) = reconcile([ev(1, i=7)], [ev(1.2, i=2, status="fixed")])
+    assert (merged.id, merged.status) == (7, "fixed")
+
+
+def test_turnover_then_its_steal_counts_once() -> None:
+    events = [ev(1, "pass", "away", i=1), ev(3, "turnover", "away", i=2), ev(3.5, "steal", i=3)]
+    result = possessions(events, {}, [])
+    assert [(p.offense, p.result) for p in result] == [("away", "turnover"), ("home", None)]
+
+
+def test_a_clean_airball_stays_sure() -> None:
+    ball = Ball(stand(FLOOR)).hold(1, 1).fly((6, 25, 9), "shot", 1.0).hold(3, 1)
+    shot = shot_of(run(ball))
+    assert (shot.result, doubtful(shot)) == ("miss", None)

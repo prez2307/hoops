@@ -28,32 +28,50 @@ def possessions(
             start, ids, result, offense = end, [], None, None
 
     next_up: Side | None = None  # who has it next, before any event says so
+    scored: Side | None = None  # just made a basket, so a free throw now is its bonus
+    robbed: Side | None = None  # just lost it to a steal, which its turnover only repeats
+    freed = start  # when the ball was next held after the latest shot
     for e in sorted(events, key=lambda e: e.t):
         decides = e.status != "needs_review" and e.side in _OTHER and e.type != "whistle"
-        if decides:
-            # A turnover names the team that lost it; everything else, the team with the ball.
-            if offense is not None and e.side != offense and e.type != "turnover":
-                if e.type == "steal":
-                    result = "turnover"
-                close(e.t)
-            if offense is None:
-                offense, next_up = e.side, None
+        if not decides:
+            ids.append(e.id)
+            last = max(last, e.t)
+            continue
+        if e.type == "turnover" and e.side == robbed and out:
+            out[-1].event_ids.append(e.id)
+            robbed = None
+            continue
+        bonus = e.type == "shot" and e.value == 1 and e.side == scored and offense is None
+        if bonus:
+            made = out.pop()
+            offense, start, result = made.offense, made.start, made.result
+            ids = [*made.event_ids, *ids]
+        scored = robbed = None
+        # A steal proves the other side had it, even with nothing else to show for that. Not
+        # when its turnover already closed their possession.
+        if offense is None and e.type == "steal" and next_up != e.side:
+            offense = _OTHER[e.side]
+        # A turnover names the team that lost it; everything else, the team with the ball.
+        if offense is not None and e.side != offense:
+            if e.type == "steal":
+                result, robbed = "turnover", offense
+            close(min(freed, e.t) if e.type == "turnover" and freed > start else e.t)
+        if offense is None:
+            offense, next_up = e.side, None
         ids.append(e.id)
         last = max(last, e.t)
-        if not decides:
-            continue
         if e.type == "shot":
-            result = e.result
+            result = "make" if result == "make" else e.result
+            freed = next((t for t in held if t > e.t), times[-1] if times else e.t)
             # A free throw may be followed by another, so it never ends the possession itself.
             if e.result == "make" and e.value != 1:
-                end = next((t for t in held if t > e.t), times[-1] if times else e.t)
-                next_up = _OTHER[e.side]
-                close(end)
-                last = end
-        elif e.type == "turnover" and e.side == offense:
+                scored, next_up = e.side, _OTHER[e.side]
+                close(freed)
+                last = freed
+        elif e.type == "turnover":
             result, next_up = "turnover", _OTHER[e.side]
             close(e.t)
-        elif e.type in ("steal", "turnover"):
+        elif e.type == "steal":
             result = None
 
     final = max(times[-1] if times else last, last)

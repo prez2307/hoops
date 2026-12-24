@@ -4,8 +4,8 @@ The holder, pass, steal, shot and made rules are ported from ClutchMetrics
 (https://github.com/raghav1210gupta/ClutchMetrics, model/match_events.py, MIT, see
 THIRD_PARTY.md), with its pixel and metre distances turned into feet.
 
-A wrong answer is worse than "not sure": anything resting on weak evidence gets a confidence
-under SURE, and `doubtful` sends it for a second look.
+A wrong answer is worse than "not sure": anything resting on weak evidence gets a low
+confidence, and `checks.doubtful` sends it for a second look.
 """
 
 import math
@@ -13,13 +13,12 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from typing import Literal
 
 from film.domain.court import Court, End, shot_value
 from film.domain.types import BallPoint, Event, EventResult, EventType, Position, Side, Track
 
-SURE = 0.6  # confidence below this is doubtful
-_GOOD, _WEAK, _AGREED = 0.8, 0.4, 0.15
+_GOOD = 0.8
+WEAK = 0.4  # below checks.SURE
 _REACH = 3.5  # a player this close to the ball can be holding it
 _HOLD_S = 0.2  # a shorter touch is a brush
 _SOLID_S = 0.4  # shooter or stealer
@@ -35,24 +34,12 @@ _RIM_Z = 10.0
 _MAKE_R = 0.9
 _LINE_FT = 3.0
 _UNSEEN_S = 0.5
-_MATCH_S = 1.5
 _BREAK_S = 300.0  # a gap this long is half-time: teams may have swapped ends
 _NEIGHBOURS = 6
 _COURT = Court()
 _TEAMS = ("home", "away")
 
 Rims = Mapping[str, tuple[float, float, float]]
-
-
-@dataclass(frozen=True)
-class ShotAnswer:
-    """The second look's answer. `shooter` is the letter drawn on the player."""
-
-    shooter: str | None
-    made: bool | None
-    value: Literal[1, 2, 3] | None
-    passer: str | None
-    sure: bool
 
 
 @dataclass(frozen=True)
@@ -149,7 +136,8 @@ class _Play:
             _dist(s, b.x, b.y) - s.err > worst for i, s in spots.items() if i != track
         )
 
-    def holds(self) -> list[_Hold]:
+    def holds(self) -> tuple[list[_Hold], list[_Hold]]:
+        """Real holds, and the touches too short to be one."""
         runs: list[tuple[int, list[int], list[bool]]] = []
         previous: int | None = None
         for n, b in enumerate(self.ball):
@@ -165,10 +153,13 @@ class _Play:
                 runs.append((previous, [n], [clear]))
 
         out: list[_Hold] = []
+        touches: list[_Hold] = []
         for track, at, clear_at in runs:
             start, end = self.ball[at[0]].t, self.ball[at[-1]].t
             seconds = end - start + self.step
             if seconds < _HOLD_S - 1e-6:
+                side = self.side[track]
+                touches.append(_Hold(track, side, at[0], at[-1], start, end, seconds, False))
                 continue
             sure = sum(clear_at) * 2 > len(clear_at)
             last = out[-1] if out else None
@@ -186,12 +177,13 @@ class _Play:
             else:
                 side = self.side[track]
                 out.append(_Hold(track, side, at[0], at[-1], start, end, seconds, sure))
-        return out
+        return out, touches
 
-    def unseen(self, t: float) -> bool:
-        """Was the ball out of sight for over half a second around this moment?"""
-        low = bisect_left(self.ball, t - 1.0, key=_time)
-        near = self.ball[low : bisect_right(self.ball, t + 1.0, key=_time)]
+    def unseen(self, start: float, end: float | None = None) -> bool:
+        """Was the ball out of sight for over half a second around this moment or stretch?"""
+        until = start + 1.0 if end is None else max(start + 1.0, end + _UNSEEN_S)
+        low = bisect_left(self.ball, start - 1.0, key=_time)
+        near = self.ball[low : bisect_right(self.ball, until, key=_time)]
         if not near:
             return True
         since: float | None = None
@@ -231,24 +223,28 @@ class _Play:
                 return 0
         return None
 
-    def result(self, flight: list[BallPoint], end: str) -> EventResult | None:
+    def result(self, flight: list[BallPoint], end: str) -> tuple[EventResult | None, int]:
+        """Make or miss, and the sample that settled it (the last one if nothing did)."""
         rx, ry, rz = self.rims[end]
-        crossings: list[tuple[float, float]] = []  # sideways distance and error at rim height
-        for a, b in pairwise(flight):
+        crossings: list[tuple[float, float, int]] = []  # sideways distance, error, sample
+        for n, (a, b) in enumerate(pairwise(flight), 1):
             if a.z is None or b.z is None or b.t - a.t > 0.5 or not a.z >= rz > b.z:
                 continue
             f = (a.z - rz) / (a.z - b.z)
             x, y = a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f
-            crossings.append((math.hypot(x - rx, y - ry), max(a.err_ft, b.err_ft)))
-        if any(d + err <= _MAKE_R for d, err in crossings):
-            return "make"
+            crossings.append((math.hypot(x - rx, y - ry), max(a.err_ft, b.err_ft), n))
+        last = len(flight) - 1
+        for d, err, n in crossings:
+            if d + err <= _MAKE_R:
+                return "make", n
         # A height we do not have could be the moment it went in.
         if any(b.z is None for b in flight):
-            return None
+            return None, last
         if crossings:
-            return "miss" if all(d - err > _MAKE_R for d, err in crossings) else None
+            missed = all(d - err > _MAKE_R for d, err, _ in crossings)
+            return ("miss" if missed else None), crossings[-1][2]
         heights = [b.z for b in flight if b.z is not None]
-        return "miss" if max(heights) < rz else None  # never got up to the rim
+        return ("miss" if max(heights) < rz else None), last  # never got up to the rim
 
     def free_throw(self, track: int, t: float, end: str) -> tuple[bool, bool]:
         """(looks like it could be one, is clearly one)."""
@@ -259,17 +255,24 @@ class _Play:
         def across(s: _Spot) -> float:
             return abs(s.y - _COURT.width / 2)
 
-        def still(i: int, now: _Spot) -> bool:
+        def still(i: int, now: _Spot, slack: float = 0.0) -> bool:
             then = _at(self.people[i], t - 1.0)
-            return then is not None and _dist(then, now.x, now.y) <= 1.5
+            return then is not None and _dist(then, now.x, now.y) <= 1.5 + slack
 
         spots = self._spots(t)
         me = spots.get(track)
-        if me is None or abs(depth(me) - _COURT.ft_line) > 2.0 or across(me) > 3.0:
+        if me is None:
             return False, False
+        off_line, off_middle = abs(depth(me) - _COURT.ft_line), across(me)
         others = {i: s for i, s in spots.items() if i != track and self.side[i] in _TEAMS}
-        if not still(track, me) or any(_dist(s, me.x, me.y) < 6.0 for s in others.values()):
-            return False, False
+        gaps = {i: _dist(s, me.x, me.y) for i, s in others.items()}
+        # "Could be" allows for the position errors; "is" does not.
+        maybe = (
+            off_line <= 2.0 + me.err
+            and off_middle <= 3.0 + me.err
+            and still(track, me, me.err)
+            and all(gap + others[i].err + me.err >= 6.0 for i, gap in gaps.items())
+        )
         half_lane = _COURT.lane / 2
         along = [
             i
@@ -278,19 +281,30 @@ class _Play:
             and depth(s) <= _COURT.ft_line
             and still(i, s)
         ]
-        return True, len(along) >= 3 and me.seen and me.err <= 1.5
+        clearly = (
+            off_line <= 2.0
+            and off_middle <= 3.0
+            and still(track, me)
+            and all(gap >= 6.0 for gap in gaps.values())
+            and len(along) >= 3
+            and me.seen
+            and me.err <= 1.5
+        )
+        return maybe, clearly
 
-    def shot(self, flight: list[BallPoint], shooter: _Hold | None, clear: bool) -> Event:
-        """`flight` starts at the release."""
+    def shot(
+        self, flight: list[BallPoint], shooter: _Hold | None, clear: bool
+    ) -> tuple[Event, int]:
+        """`flight` starts at the release. Also returns the sample that settled make or miss."""
         t = flight[0].t
         end, closest = self.rim_of(flight)
         self.ends[t] = end
-        result = self.result(flight, end)
+        result, settled = self.result(flight, end)
         sure = (
             clear
             and result is not None
             and closest <= _SHOT_ZONE + max(b.err_ft for b in flight)
-            and not self.unseen(t)
+            and not self.unseen(t, flight[settled].t)
         )
         value = x = y = None
         spot = _at(self.people[shooter.track], shooter.end) if shooter else None
@@ -303,9 +317,10 @@ class _Play:
                 value = 1
             else:
                 sure = sure and not maybe_ft and abs(margin) > max(_LINE_FT, spot.err)
+            sure = sure and spot.seen
         else:
             sure = False
-        return Event(
+        event = Event(
             0,
             t,
             "shot",
@@ -316,9 +331,10 @@ class _Play:
             x,
             y,
             None,
-            _GOOD if sure else _WEAK,
+            _GOOD if sure else WEAK,
             "auto",
         )
+        return event, settled
 
     # Everything
 
@@ -328,12 +344,14 @@ class _Play:
         sure = clear and a.sure and b.sure and not self.unseen(a.end) and not self.unseen(b.start)
         if here and there:
             travelled = _dist(here, there.x, there.y)
-            if travelled < _PASS_MIN_FT:
+            # Team-mates this close are the ball step flickering; an opponent may have stripped it.
+            if kind == "pass" and travelled < _PASS_MIN_FT:
                 return None
+            sure = sure and here.seen and there.seen
             sure = sure and travelled - here.err - there.err >= _PASS_MIN_FT
         else:
             sure = False
-        conf = _GOOD if sure else _WEAK
+        conf = _GOOD if sure else WEAK
         if kind == "pass":
             x, y = (here.x, here.y) if here else (None, None)
             return Event(0, b.start, kind, a.side, a.track, None, None, x, y, b.track, conf, "auto")
@@ -343,7 +361,7 @@ class _Play:
     def events(self) -> list[Event]:
         if not self.ball:
             return []
-        every = self.holds()
+        every, touches = self.holds()
         holds = [h for h in every if h.side in _TEAMS]
         dead = [h.start for h in every if h.side == "ref" and h.seconds >= _REF_S]
 
@@ -359,7 +377,11 @@ class _Play:
             shooter, clear = self._shooter(holds[:n], free[start].t)
             # One sample past the flight: the catch shows where the ball came down.
             flight = self.ball[first + start : first + len(free) + 1]
-            shots.append((self.shot(flight, shooter, clear), first + start))
+            shot, settled = self.shot(flight, shooter, clear)
+            until = first + start + settled
+            if shooter and self._touched(shooter, [*every, *touches], until):
+                shot = replace(shot, confidence=WEAK)
+            shots.append((shot, first + start))
         out = [shot for shot, _ in shots]
 
         def between(a: float, b: float) -> bool:
@@ -402,6 +424,7 @@ class _Play:
                 continue
             spot = _at(self.people[catch.track], catch.start)
             sure = shot.result == "miss" and catch.sure and not self.unseen(catch.start)
+            sure = sure and spot is not None and spot.seen
             out.append(
                 Event(
                     0,
@@ -414,7 +437,7 @@ class _Play:
                     spot.x if spot else None,
                     spot.y if spot else None,
                     None,
-                    _GOOD if sure else _WEAK,
+                    _GOOD if sure else WEAK,
                     "auto",
                 )
             )
@@ -431,6 +454,22 @@ class _Play:
         shooter = solid[-1] if solid else recent[-1]
         # A later, shorter touch may have been the real release (catch and shoot).
         return shooter, bool(solid) and shooter is recent[-1] and shooter.sure
+
+    def _touched(self, shooter: _Hold, runs: list[_Hold], until: int) -> bool:
+        """Did someone else get a hand on it between the shooter's hold and the deciding moment?
+
+        A brush straight out of the shooter's hands, with no flight before it, is a defender
+        contesting the release and does not count.
+        """
+        return any(
+            r.track != shooter.track
+            and shooter.last < r.first < until
+            and not (
+                r.seconds < _HOLD_S - 1e-6
+                and (r.first - shooter.last - 1) * self.step < _HOLD_S - 1e-6
+            )
+            for r in runs
+        )
 
     def _check_ends(self, events: list[Event]) -> list[Event]:
         """A shot at the basket the team does not attack is probably the wrong shooter.
@@ -459,7 +498,7 @@ class _Play:
             if others and agree * 2 <= len(others):
                 wrong.add(t)
         return [
-            replace(e, confidence=_WEAK) if e.type == "shot" and e.t in wrong else e for e in events
+            replace(e, confidence=WEAK) if e.type == "shot" and e.t in wrong else e for e in events
         ]
 
 
@@ -470,110 +509,3 @@ def find_events(
     rims: Rims,
 ) -> list[Event]:
     return _Play(people, ball, tracks, rims).events()
-
-
-def _fits(a: Event, b: Event) -> bool:
-    # "other" is a side the rules (or Astra) could not tell.
-    return a.type == b.type and (a.side == b.side or "other" in (a.side, b.side))
-
-
-def _merge(rule: Event, logged: Event) -> Event:
-    if "fixed" in (rule.status, logged.status):
-        return rule if rule.status == "fixed" else logged
-    differ = any(
-        a is not None and b is not None and a != b
-        for a, b in (
-            (rule.track, logged.track),
-            (rule.result, logged.result),
-            (rule.value, logged.value),
-        )
-    )
-    # Something only Astra could say has one source, not two.
-    one_sided = any(
-        a is None and b is not None
-        for a, b in ((rule.track, logged.track), (rule.result, logged.result))
-    )
-    confidence = min(1.0, rule.confidence + _AGREED)
-    return replace(
-        rule,
-        side=logged.side if rule.side == "other" else rule.side,
-        track=logged.track if rule.track is None else rule.track,
-        to_track=logged.to_track if rule.to_track is None else rule.to_track,
-        result=logged.result if rule.result is None else rule.result,
-        value=logged.value if rule.value is None else rule.value,
-        confidence=_WEAK if differ or one_sided else confidence,
-    )
-
-
-def reconcile(rules: list[Event], logged: list[Event]) -> list[Event]:
-    """Join the two logs one to one, nearest in time first. The rules keep time and place."""
-    pairs = sorted(
-        (abs(r.t - g.t), i, j)
-        for i, r in enumerate(rules)
-        for j, g in enumerate(logged)
-        if _fits(r, g) and abs(r.t - g.t) <= _MATCH_S
-    )
-    match: dict[int, int] = {}
-    for _, i, j in pairs:
-        if i not in match and j not in match.values():
-            match[i] = j
-
-    def alone(e: Event) -> Event:
-        return e if e.status == "fixed" else replace(e, confidence=min(e.confidence, _WEAK))
-
-    out = [_merge(r, logged[match[i]]) if i in match else alone(r) for i, r in enumerate(rules)]
-    free = max((e.id for e in rules), default=0)
-    for j, g in enumerate(logged):
-        if j not in match.values():
-            free += 1
-            out.append(replace(alone(g), id=free))
-    return sorted(out, key=lambda e: e.t)
-
-
-_QUESTIONS: dict[EventType, str] = {
-    "pass": "Who passed to whom?",
-    "steal": "Was it a steal, and by whom?",
-    "shot": "Who shot, did it go in, and who passed?",
-    "rebound": "Who got the rebound?",
-    "turnover": "Was it a turnover, and by whom?",
-    "whistle": "What was the whistle for?",
-}
-
-
-def doubtful(event: Event) -> str | None:
-    """The question for a second look, or None. Each event gets one look."""
-    if event.status != "auto":
-        return None
-    if event.type == "shot":
-        if event.track is None:
-            return "Who shot the ball?"
-        if event.result is None:
-            return "Did the shot go in?"
-        if event.value != 1 and event.x is not None and event.y is not None:
-            # The event does not say which basket; the nearer one, short of a heave.
-            end: End = "left" if event.x < _COURT.length / 2 else "right"
-            if abs(shot_value(event.x, event.y, end)[1]) <= _LINE_FT:
-                return "Was it a two or a three?"
-    return _QUESTIONS[event.type] if event.confidence < SURE else None
-
-
-def apply_check(
-    event: Event, answer: ShotAnswer, letters: Mapping[str, Track] | None = None
-) -> Event:
-    """Take the second look's answer. `letters` says which track each drawn letter is on."""
-    if event.status == "fixed":
-        return event
-    unsure = replace(event, status="needs_review")
-    named = (letters or {}).get(answer.shooter or "")
-    missing = named is None and (event.type != "whistle" or answer.shooter is not None)
-    if event.type == "shot":
-        missing = missing or answer.made is None or answer.value is None
-    if not answer.sure or missing:
-        return unsure
-    after = replace(event, status="rewatched", confidence=0.9)
-    if named:
-        after = replace(after, track=named.id, side=named.side)
-    if event.type != "shot":
-        return after
-    result: EventResult = "make" if answer.made else "miss"
-    return replace(after, result=result, value=answer.value)
