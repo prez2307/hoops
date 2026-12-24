@@ -1,62 +1,51 @@
 """The ball's path on the court, with height from physics.
 
-Astra's marks (anchors) say where the ball is and who holds it about every 1.5 s. The small
-model's candidates fill in the frames between. One camera cannot see depth, so a flight gets a
+Astra's marks (anchors) say who holds the ball about every 1.5 s, and ball_path.py where it is
+in the picture. One camera cannot see depth, so a flight gets a
 height only when both its ends touch something whose place is known: hands, floor, board or rim.
 Everything else is kept, but marked unsure.
-
-Linking candidates and filling gaps are ported from ClutchMetrics model/basketball_pipeline.py
-(`link_ball_path`, `fill_ball_gaps`; MIT, see THIRD_PARTY.md). Its shared picture is replaced by
-directions from the camera, and its restarts by Astra's marks.
 """
 
 import math
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
-from pathlib import Path
 from typing import Any, Literal
 
-import av
 import numpy as np
 import numpy.typing as npt
 from scipy.optimize import linear_sum_assignment
-from scipy.signal import butter, find_peaks, sosfilt, spectrogram
+from scipy.signal import find_peaks
 
 from film.domain.types import Anchor, BallPoint, BallState, Box, Position
+from film.vision.ball_path import SNAP_PX, Floats, PathPoint, angle, choose_path, view_at, way_to
 from film.vision.camera import FULL_WIDTH, View, floor_error, to_floor, to_pixel
 
-Floats = npt.NDArray[np.float64]
 Point = tuple[float, float, float]
-PathPoint = tuple[float, float, float, bool]  # t, px, py, seen
-Sound = tuple[float, Literal["thump", "whistle"]]
 
 GRAVITY = 32.17
 BALL_R = 0.39  # feet
 PIXEL = 2.0  # how well the ball's centre is found, px
 
-# Linking, in radians seen from the camera
-SPEED = 1.2  # per second: 60 ft/s at 50 ft
-SLACK = 0.01
-FLOOR_CONF = 0.1
-FAR_COST = 0.3  # as in ClutchMetrics
-LENGTH_COST = 10.0  # per radian, so a detour to a false ball has to pay for itself
-STILL = 0.006  # finds this close, seconds apart, are one printed ball
-SNAP_PX = 30.0  # an Astra mark is this good, on a picture FULL_WIDTH wide
-
 HOLD_REACH = 3.0  # feet from a player's middle that he can hold or dribble the ball
 TOP = 8.5  # higher than this over the holder's spot, it has left his hands
 OUT = 3  # finds out of reach in a row that end a hold
+
+# Seconds of play, so slow motion stretches them on the video's clock
 TOUCH_S = 0.5  # a hold Astra did not mark must last this long
 GAP_S = 0.5  # what happened in a longer gap is only known if one arc explains both sides
 LOST_S = 2.0  # after this long unseen, anything may have happened
-THUMP_S = 0.1
 DRIBBLE_S = 1.5  # bounces further apart are separate dribbles
+FLIGHT_S = 3.0  # nothing thrown indoors flies longer
+DOUBT_S = 0.5  # around an Astra mark that no path can reach
+
+PASS_SPEED = 20.0  # feet a second that even a slow pass covers
+NEAR_RIM = 6.0  # a throw coming down this close to a rim is a shot
 BREAK_COST = 20.0  # how much better two arcs must fit than one
 MAX_MISS = 9.0  # a find this many squared errors off counts no more: it may be a false one
 UNSURE_FT = 3.0  # worse than this and the height is not worth giving
-DOUBT_S = 0.5  # around an Astra mark that no path can reach
+GUESS_FT = UNSURE_FT + 0.5  # the least error of anything not known; events trust less than this
 
 
 @dataclass(frozen=True)
@@ -78,200 +67,22 @@ class Segment:
     end_at: Contact | None
 
 
-# --- Directions
-
-
-def _view(views: Sequence[View], t: float) -> View | None:
-    """The trusted view of the frame at t; views are in time order."""
-    i = bisect_left(views, t, key=lambda v: v.t)
-    near = min(views[max(i - 1, 0) : i + 1], key=lambda v: abs(v.t - t), default=None)
-    return near if near and near.ok and abs(near.t - t) <= 0.02 else None
-
-
-def _way(view: View, px: tuple[float, float]) -> Floats | None:
-    """The court direction the camera sees a pixel in."""
-    # A ray meets the floor or, above the horizon, a level higher than any camera stands.
-    for z in (0.0, 100.0):
-        x, y = to_floor(view, px, z)
-        if math.isfinite(x) and math.isfinite(y):
-            way = np.array([x, y, z]) - view.lens.position
-            return np.asarray(way / np.linalg.norm(way))
-    return None
-
-
-def _angle(a: Any, b: Any) -> Any:
-    return np.linalg.norm(a - b, axis=-1)  # small angles between unit vectors
-
-
-# --- Choosing the path
-
-
-@dataclass
-class _Find:
-    t: float
-    px: tuple[float, float]
-    way: Floats
-    reward: float
-    unit: float  # radians that one pixel of a FULL_WIDTH picture covers
-
-
-def _find(view: View, px: tuple[float, float], reward: float) -> _Find | None:
-    way = _way(view, px)
-    unit = view.lens.size[0] / FULL_WIDTH / view.f
-    return None if way is None else _Find(view.t, px, way, reward, unit)
-
-
-def _without_printed(finds: list[_Find], marks: list[_Find]) -> list[_Find]:
-    """Drops spots that stay put although Astra marks the ball elsewhere.
-
-    Two marks have to say so when there are two, because one can be wrong.
-    """
-    if not marks or not finds:
-        return finds
-    ways, times = np.array([f.way for f in finds]), np.array([f.t for f in finds])
-    against = np.zeros(len(finds), int)
-    for mark in marks:
-        apart = np.abs(times - mark.t)
-        wrong = (apart <= 0.1) & (_angle(ways, mark.way) > SPEED * apart + SNAP_PX * mark.unit)
-        if wrong.any():
-            against += _angle(ways[:, None], ways[wrong][None]).min(1) < STILL
-    return [f for f, count in zip(finds, against, strict=True) if count < min(2, len(marks))]
-
-
-def _chain(finds: list[_Find], first: _Find | None, last: _Find | None) -> list[_Find] | None:
-    """The best path a ball could take through the finds, between two marks if they are given.
-
-    Finds may be skipped. None when the last mark cannot be reached from the first.
-    """
-    low = first.t if first else -math.inf
-    high = last.t if last else math.inf
-    row = [f for f in finds if low < f.t < high]
-    row = ([first] if first else []) + row + ([last] if last else [])
-    if not row:
-        return []
-    times, ways = np.array([f.t for f in row]), np.array([f.way for f in row])
-    score, back = np.full(len(row), -np.inf), np.full(len(row), -1)
-    for i, find in enumerate(row):
-        if not first or i == 0:
-            score[i] = find.reward
-        gap = find.t - times[:i]
-        far = _angle(ways[:i], find.way)
-        limit = SPEED * gap + SLACK
-        link = score[:i] + find.reward - FAR_COST * far / limit - LENGTH_COST * far
-        link[(gap <= 0) | (far > limit)] = -np.inf
-        if i and link.max() > score[i]:
-            back[i] = link.argmax()
-            score[i] = link[back[i]]
-    at = len(row) - 1 if last else int(score.argmax())
-    if not np.isfinite(score[at]):
-        return None
-    path = [row[at]]
-    while back[at] >= 0:
-        at = int(back[at])
-        path.append(row[at])
-    return path[::-1]
-
-
-def _contradicted(mark: _Find, chain: list[_Find] | None) -> bool:
-    """Was the ball followed without a break, somewhere else, while Astra marked it here?"""
-    if not chain:
-        return False
-    # A jump while unseen could be a jump onto a false ball, so then Astra is believed.
-    for a, b in pairwise(chain):
-        if b.t - a.t > 0.1 and _angle(a.way, b.way) > 2 * SNAP_PX * mark.unit:
-            return False
-    before = [f for f in chain if mark.t - 0.15 <= f.t <= mark.t]
-    after = [f for f in chain if mark.t <= f.t <= mark.t + 0.15]
-    return bool(before and after) and all(
-        _angle(f.way, mark.way) > SPEED * abs(f.t - mark.t) + 2 * SNAP_PX * mark.unit
-        for f in (before[-1], after[0])
-    )
-
-
-def choose_path(
-    candidates: Mapping[float, list[Box]], views: Sequence[View], anchors: Sequence[Anchor] = ()
-) -> list[PathPoint]:
-    """Where the ball is in the picture at every searched frame and mark, first to last find.
-
-    Frames without a trusted view are left out. A mark that contradicts an unbroken path through
-    the marks around it is dropped.
-    """
-    finds: list[_Find] = []
-    for t, boxes in sorted(candidates.items()):
-        view = _view(views, t)
-        for box in boxes if view else []:
-            assert view is not None
-            centre = (box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2
-            find = _find(view, centre, box.conf - FLOOR_CONF)
-            if find:
-                finds.append(replace(find, t=t))
-    marks: list[_Find] = []
-    for anchor in sorted(anchors, key=lambda a: a.t):
-        view = _view(views, anchor.t)
-        mark = _find(view, anchor.ball, 0.5) if view and anchor.ball else None
-        if mark:
-            marks.append(replace(mark, t=anchor.t))
-    finds = _without_printed(finds, marks)
-
-    # The small model places the ball better than Astra does, once Astra says which one it is.
-    snapped: list[_Find] = []
-    for mark in marks:
-        near = [
-            f
-            for f in finds
-            if abs(f.t - mark.t) <= 0.04 and _angle(f.way, mark.way) <= SNAP_PX * mark.unit
-        ]
-        best = min(near, key=lambda f: (abs(f.t - mark.t), _angle(f.way, mark.way)), default=mark)
-        if not snapped or best.t > snapped[-1].t:
-            snapped.append(best)
-
-    kept: list[_Find | None] = [None]  # None: open ends
-    chains: list[list[_Find]] = []
-    for n, stop in enumerate([*snapped, None]):
-        if stop and not any(stop is f for f in finds):
-            later = snapped[n + 1] if n + 1 < len(snapped) else None
-            if (kept[-1] or later) and _contradicted(stop, _chain(finds, kept[-1], later)):
-                continue
-        chain = _chain(finds, kept[-1], stop)
-        if chain is None:  # no ball is that fast; the mark before it is as good, so keep that
-            continue
-        kept.append(stop)
-        chains.append(chain)
-    path = {f.t: f for chain in chains for f in chain}
-    if not path:
-        return []
-
-    known = [path[t] for t in sorted(path)]
-    out: list[PathPoint] = []
-    for t in sorted({*candidates, *path}):
-        if t in path:
-            out.append((t, *path[t].px, True))
-        elif known[0].t < t < known[-1].t and (view := _view(views, t)):
-            i = bisect_left(known, t, key=lambda f: f.t)
-            a, b = known[i - 1], known[i]
-            way = a.way + (b.way - a.way) * (t - a.t) / (b.t - a.t)
-            x, y, z = view.lens.position + 50 * way
-            px = to_pixel(view, (float(x), float(y), float(z)))
-            if math.isfinite(px[0]) and math.isfinite(px[1]):
-                out.append((t, *px, False))
-    return out
-
-
 # --- Flights
 
 
 class _Sight:
-    """The path as rays from the camera."""
+    """The path as rays from the camera, on the clock of the game: `t` runs slower than the
+    video when it is played in slow motion, so gravity and every time limit stay the same."""
 
-    def __init__(self, path: Sequence[PathPoint], views: Sequence[View]) -> None:
+    def __init__(self, path: Sequence[PathPoint], views: Sequence[View], rate: float) -> None:
         n = len(path)
-        self.t = np.array([p[0] for p in path])
+        self.t = np.array([p[0] for p in path]) * rate
         self.px = [(p[1], p[2]) for p in path]
-        self.views = [_view(views, p[0]) for p in path]
+        self.views = [view_at(views, p[0]) for p in path]
         self.eye, self.way = np.full((n, 3), math.nan), np.full((n, 3), math.nan)
         self.sharp = np.full(n, math.nan)  # radians the ball's direction may be off
         for i, view in enumerate(self.views):
-            way = _way(view, self.px[i]) if view else None
+            way = way_to(view, self.px[i]) if view else None
             if view and way is not None:
                 self.eye[i], self.way[i], self.sharp[i] = view.lens.position, way, PIXEL / view.f
         self.seen = np.array([p[3] for p in path], bool) & np.isfinite(self.way[:, 0])
@@ -299,7 +110,6 @@ class _Arc:
     """Free flight: place and speed at t0, and how sure they are."""
 
     t0: float
-    g: float
     p: Floats
     cov: Floats
     cost: float
@@ -307,13 +117,15 @@ class _Arc:
 
     def at(self, t: float) -> Floats:
         s = t - self.t0
-        return np.asarray(self.p[:3] + self.p[3:] * s - np.array([0, 0, self.g / 2 * s * s]))
+        return np.asarray(self.p[:3] + self.p[3:] * s - np.array([0, 0, GRAVITY / 2 * s * s]))
+
+    def spread(self, t: float) -> Floats:
+        """Covariance of the place at t."""
+        move = np.hstack([np.eye(3), np.eye(3) * (t - self.t0)])
+        return np.asarray(move @ self.cov @ move.T * max(1.0, self.off))
 
     def err(self, t: float) -> float:
-        s = t - self.t0
-        move = np.hstack([np.eye(3), np.eye(3) * s])
-        spread = float(np.sqrt(np.trace(move @ self.cov @ move.T)))
-        return spread * max(1.0, math.sqrt(self.off))
+        return math.sqrt(float(np.trace(self.spread(t))))
 
 
 # With nothing to tie it to, a ball is somewhere over the court at a speed people throw at.
@@ -321,7 +133,7 @@ _USUAL = np.array([42.0, 25.0, 6.0, 0.0, 0.0, 0.0])
 _USUAL_ERR = np.array([40.0, 25.0, 6.0, 40.0, 40.0, 40.0])
 
 
-def _arc(sight: _Sight, rows: Any, ties: Sequence[tuple[float, Contact]], g: float) -> _Arc:
+def _arc(sight: _Sight, rows: Any, ties: Sequence[tuple[float, Contact]]) -> _Arc:
     """The free flight that best fits the seen rays and the contacts. Linear, because a point on
     an arc at a known time is linear in the arc's start and speed."""
     rows = np.asarray(rows, int)
@@ -330,7 +142,7 @@ def _arc(sight: _Sight, rows: Any, ties: Sequence[tuple[float, Contact]], g: flo
     t0 = float(times.mean()) if len(times) else 0.0
     s = sight.t[rows] - t0
     across = sight.across[rows]
-    fall = across[:, :, 2] * (g / 2 * s**2)[:, None]
+    fall = across[:, :, 2] * (GRAVITY / 2 * s**2)[:, None]
     lines = np.concatenate([across, across * s[:, None, None]], -1).reshape(-1, 6)
     goals = (np.einsum("nij,nj->ni", across, sight.eye[rows]) + fall).ravel()
 
@@ -338,7 +150,7 @@ def _arc(sight: _Sight, rows: Any, ties: Sequence[tuple[float, Contact]], g: flo
     for t, contact in ties:
         s_c = t - t0
         tied.append(np.hstack([np.eye(3), np.eye(3) * s_c]) / contact.err_ft)
-        lifted = np.array(contact.xyz) + [0, 0, g / 2 * s_c * s_c]
+        lifted = np.array(contact.xyz) + [0, 0, GRAVITY / 2 * s_c * s_c]
         tied_goals.append(lifted / contact.err_ft)
     hold = np.vstack([*tied, np.diag(1 / _USUAL_ERR)])
     hold_goal = np.concatenate([*tied_goals, _USUAL / _USUAL_ERR])
@@ -353,7 +165,7 @@ def _arc(sight: _Sight, rows: Any, ties: Sequence[tuple[float, Contact]], g: flo
         b = np.concatenate([goals * weight, hold_goal])
         cov = np.linalg.inv(a.T @ a)
         p = cov @ (a.T @ b)
-        where = p[:3] + np.outer(s, p[3:]) - np.outer(g / 2 * s**2, [0, 0, 1])
+        where = p[:3] + np.outer(s, p[3:]) - np.outer(GRAVITY / 2 * s**2, [0, 0, 1])
         far = np.maximum(np.linalg.norm(where - sight.eye[rows], axis=1), 5.0)
         miss = (lines @ p - goals).reshape(-1, 2) / (sight.sharp[rows] * far)[:, None]
         square = (miss**2).sum(1)
@@ -361,7 +173,7 @@ def _arc(sight: _Sight, rows: Any, ties: Sequence[tuple[float, Contact]], g: flo
     ends = hold[:-6] @ p - hold_goal[:-6]
     each = np.concatenate([square, (ends.reshape(-1, 3) ** 2).sum(1)])
     capped = np.minimum(each, MAX_MISS)
-    return _Arc(t0, g, p, cov, float(capped.sum()), float(capped.mean()) if len(each) else 0.0)
+    return _Arc(t0, p, cov, float(capped.sum()), float(capped.mean()) if len(each) else 0.0)
 
 
 def fly(
@@ -373,18 +185,34 @@ def fly(
 ) -> list[BallPoint]:
     """One free flight, touching `start_at` at the first point's time and `end_at` at the last's.
 
-    `rate` is the playback speed: at half speed things fall a quarter as fast on the video's
-    clock. With a loose end the depth is a guess, so there is no height.
+    `rate` is the playback speed, 0.5 in half-speed slow motion. With a loose end the depth is a guess, so there is no height.
     """
+    return _flown(points, (start_at, end_at), (None, None), views, rate)
+
+
+def _over_court(x: float, y: float) -> bool:
+    return -6 <= x <= 90 and -6 <= y <= 56
+
+
+def _flown(
+    points: Sequence[PathPoint],
+    ends: tuple[Contact | None, Contact | None],
+    hints: tuple[Contact | None, Contact | None],
+    views: Sequence[View],
+    rate: float,
+) -> list[BallPoint]:
+    """`hints` say roughly where a loose end is. They keep the depth sensible, and give no height."""
     if not points:
         return []
-    sight = _Sight(points, views)
-    ends = ((points[0][0], start_at), (points[-1][0], end_at))
-    ties = [(t, contact) for t, contact in ends if contact]
-    arc = _arc(sight, range(len(points)), ties, GRAVITY * rate**2)
+    sight = _Sight(points, views, rate)
+    times = float(sight.t[0]), float(sight.t[-1])
+    both = zip(times, ends, hints, strict=True)
+    ties = [(t, tie) for t, end, hint in both if (tie := end or hint)]
+    arc = _arc(sight, range(len(points)), ties)
+    lost = not all(_over_court(*arc.at(t)[:2]) for t in sight.t)
     out = []
     for i, (t, _, _, seen) in enumerate(points):
-        x, y, z = (float(v) for v in arc.at(t))
+        x, y, z = (float(v) for v in arc.at(t * rate))
         view = sight.views[i]
         camera = 0.0
         if view:
@@ -392,10 +220,16 @@ def fly(
             # still be off, it is smaller by the ray's slope.
             eye = view.lens.position
             camera = view.err_ft * min(1.0, float(eye[2]) / math.dist(eye, (x, y, z)))
-        err = math.hypot(arc.err(t), camera)
-        sure = len(ties) == 2 and err <= UNSURE_FT and arc.off <= MAX_MISS / 2
+        err = math.hypot(arc.err(t * rate), camera)
+        if lost and ties:  # too little was seen to fit: go straight from one end to the other
+            known = [(*tie.xyz[:2], tie.err_ft) for _, tie in ties]
+            x, y, err = (
+                float(np.interp(t * rate, [s for s, _ in ties], one))
+                for one in zip(*known, strict=True)
+            )
+        sure = not lost and None not in ends and err <= UNSURE_FT and arc.off <= MAX_MISS / 2
         if not sure:
-            err = max(err, UNSURE_FT + 0.5)
+            err = max(err, GUESS_FT)
         out.append(
             BallPoint(
                 t, x, y, max(z, BALL_R) if sure else None, err, "unknown", None, seen and sure
@@ -454,7 +288,7 @@ def _tracks_of(
 
 def _disputed(path: Sequence[PathPoint], anchor: Anchor, views: Sequence[View]) -> bool:
     """Did the path go somewhere other than where Astra marked the ball?"""
-    view = _view(views, anchor.t)
+    view = view_at(views, anchor.t)
     if not view or not anchor.ball or not path:
         return False
     i = bisect_left(path, anchor.t, key=lambda p: p[0])
@@ -472,7 +306,13 @@ class _Hold:
     last: int
     seed: int
     err: float  # feet the ball may be from the player's middle
-    hands_err: float = 1.5  # how well the ends are placed
+    # Stretches it may still have been on its way: from, error then, to, error then.
+    away: list[tuple[float, float, float, float]] = field(default_factory=list)
+
+    def off(self, t: float) -> float:
+        """How far from him the ball may be at t, however near it looks."""
+        errs = [np.interp(t, (a, b), (at_a, at_b)) for a, at_a, b, at_b in self.away if a <= t <= b]
+        return max([self.err, *map(float, errs)])
 
 
 class _Finder:
@@ -483,15 +323,13 @@ class _Finder:
         rims: Mapping[str, Point],
         views: Sequence[View],
         anchors: Sequence[Anchor],
-        sounds: Iterable[Sound],
         rate: float,
     ) -> None:
-        self.path, self.views, self.rims = path, views, rims
-        self.sight = _Sight(path, views)
+        self.path, self.rims, self.rate = path, rims, rate
+        self.sight = _Sight(path, views, rate)
         self.t, self.seen = self.sight.t, self.sight.seen
-        self.g = GRAVITY * rate**2
-        self.thumps = [t for t, kind in sounds if kind == "thump"]
-        self.spot = {i: _stand(rows, self.t) for i, rows in people.items()}
+        video = np.array([p[0] for p in path])
+        self.spot = {i: _stand(rows, video) for i, rows in people.items()}
         self.miss: dict[int, Floats] = {}
         self.high: dict[int, Floats] = {}
         self.reach: dict[int, npt.NDArray[np.bool_]] = {}
@@ -504,14 +342,16 @@ class _Finder:
         for anchor in sorted(anchors, key=lambda a: a.t):
             if anchor.holder is None:
                 continue
-            track = _tracks_of(anchor, people, _view(views, anchor.t)).get(anchor.holder)
-            row = int(np.abs(self.t - anchor.t).argmin())
-            if track is None or abs(self.t[row] - anchor.t) > 0.05:
+            track = _tracks_of(anchor, people, view_at(views, anchor.t)).get(anchor.holder)
+            row = int(np.abs(video - anchor.t).argmin())
+            if track is None or abs(video[row] - anchor.t) > 0.05:
                 continue
             if not math.isfinite(self.spot[track][row][0]):  # matched, but not placed on court
                 continue
             # When the mark itself is not believed, the name needs the path's support.
             if _disputed(path, anchor, views) and not self.reach[track][row]:
+                continue
+            if self.flying(row, track):
                 continue
             if not self.seeds or row > self.seeds[-1][0]:
                 self.seeds.append((row, track))
@@ -519,14 +359,38 @@ class _Finder:
 
     def run(self) -> list[Segment]:
         holds = self.holds()
-        for hold in holds:
-            self.held(hold)
         edges: list[_Hold | None] = [None, *holds, None]
+        self.all_holds = holds
         for a, b in pairwise(edges):
             self.free(a.last if a else 0, b.first if b else len(self.t) - 1, a, b)
+        for hold in self.all_holds:
+            self.held(hold)
         return sorted(self.out, key=lambda s: (s.start, s.end))
 
+    def add(
+        self,
+        start: float,
+        end: float,
+        state: BallState,
+        holder: int | None,
+        a: Contact | None,
+        b: Contact | None,
+    ) -> None:
+        def video(t: float) -> float:
+            row = int(np.abs(self.t - t).argmin())
+            return self.path[row][0] if abs(self.t[row] - t) < 1e-9 else t / self.rate
+
+        self.out.append(Segment(video(start), video(end), state, holder, a, b))
+
     # Holds
+
+    def flying(self, row: int, track: int) -> bool:
+        """Is the ball plainly in the air where Astra gives it to a player?"""
+        near = np.flatnonzero(self.seen & (np.abs(self.t - self.t[row]) <= 0.3))
+        if len(near) >= 6:
+            return _arc(self.sight, near, []).off < 2
+        far = self.miss[track][row] > 2 * HOLD_REACH + self.spot[track][row][2]
+        return bool(far or self.high[track][row] > TOP + 2)
 
     def grow(self, row: int, step: int, stop: int, track: int, same: bool) -> int:
         """The last find within the holder's reach, going from Astra's mark towards `stop`."""
@@ -573,28 +437,21 @@ class _Finder:
         return out
 
     def hand_over(self, a: _Hold, b: _Hold) -> None:
-        """Both could have it for a while: change hands where the ball gets nearer to the other."""
-        rows = np.arange(max(b.first, a.seed), min(a.last, b.seed) + 1)
-        near_a = np.minimum(np.nan_to_num(self.miss[a.track][rows], nan=10.0), 10.0)
-        near_b = np.minimum(np.nan_to_num(self.miss[b.track][rows], nan=10.0), 10.0)
-        cut = int(rows[np.argmin(np.cumsum(near_a) + near_b.sum() - np.cumsum(near_b))])
-        a.last, b.first = min(cut, b.seed - 1), min(cut + 1, b.seed)
-        apart = math.dist(self.spot[a.track][cut][:2], self.spot[b.track][cut][:2])
-        if apart > 2 * HOLD_REACH:
-            # One stands behind the other: the pass went along the camera's line of sight, so
-            # it took time that cannot be seen. 30 ft/s is an ordinary pass.
-            half = apart / 30 / 2
-            middle = (self.t[a.last] + self.t[b.first]) / 2
-            a.last = max(a.seed, int(np.searchsorted(self.t, middle - half, "right")) - 1)
-            b.first = min(b.seed, int(np.searchsorted(self.t, middle + half)))
-            a.hands_err = b.hands_err = 3.0
+        """Both could have it for a while: change hands halfway, and be unsure throughout."""
+        low, high = max(b.first, a.seed), min(a.last, b.seed)
+        a.last = min((low + high) // 2, b.seed - 1)
+        b.first = a.last + 1
+        apart = math.dist(self.spot[a.track][a.seed][:2], self.spot[b.track][b.seed][:2])
+        a.away.append((self.t[low], apart, self.t[a.last], apart))
+        b.away.append((self.t[b.first], apart, self.t[high], apart))
 
     def hands(self, hold: _Hold, row: int) -> Contact:
         """The point of the ball's ray nearest to the player."""
+        near = 1.5
         x, y, err = self.spot[hold.track][row]
         miss, high = self.miss[hold.track][row], self.high[hold.track][row]
         if not math.isfinite(miss + high):
-            return Contact("hands", (float(x), float(y), 3.5), hold.hands_err + 3.0)
+            return Contact("hands", (float(x), float(y), 3.5), near + 3.0)
         eye, way = self.sight.eye[row], self.sight.way[row]
         flat = way[:2] / np.linalg.norm(way[:2])
         nearest = eye[:2] + flat * ((np.array([x, y]) - eye[:2]) @ flat)
@@ -603,7 +460,7 @@ class _Finder:
         return Contact(
             "hands",
             (float(nearest[0]), float(nearest[1]), height),
-            math.hypot(hold.hands_err, float(err), beyond),
+            math.hypot(near, float(err), beyond),
         )
 
     def held(self, hold: _Hold) -> None:
@@ -619,16 +476,18 @@ class _Finder:
             row = int(np.abs(self.t - t).argmin())
             miss = float(self.miss[hold.track][row])
             beyond = max(0.0, miss - HOLD_REACH) if math.isfinite(miss) else 0.0
-            return Contact("hands", (x, y, 3.5), math.hypot(hold.err, err, beyond))
+            return Contact("hands", (x, y, 3.5), math.hypot(hold.off(t), err, beyond))
 
-        def add(start: float, end: float, state: BallState, a: Contact, b: Contact) -> None:
-            if end > start or state == "held":
-                self.out.append(Segment(start, end, state, hold.track, a, b))
+        def keep(start: float, end: float) -> None:
+            # The error runs straight between a segment's ends, so cut where it bends.
+            bends = [t for a, _, b, _ in hold.away for t in (a, b) if start < t < end]
+            for a, b in pairwise([start, *sorted(bends), end]):
+                self.add(a, b, "held", hold.track, body(a), body(b))
 
         start, end = float(self.t[rows[0]]), float(self.t[rows[-1]])
         seen = rows[self.seen[rows]]
         low, _ = find_peaks(-self.high[hold.track][seen], height=-1.8, prominence=1.0)
-        bounces = [self.bounce(int(i), hold.track) for i in seen[low]]
+        bounces = [self.bounce(int(i), hold) for i in seen[low]]
         bounces = [b for b in bounces if start < b[0] < end]
         groups: list[list[tuple[float, Contact]]] = []
         for bounce in bounces:
@@ -645,17 +504,14 @@ class _Finder:
             half = min(gaps) / 2 if gaps else 0.3
             down, up = max(at, group[0][0] - half), min(end, group[-1][0] + half)
             if down > at:
-                add(at, down, "held", body(at), body(down))
+                keep(at, down)
             touches = [(down, body(down)), *group, (up, body(up))]
             for (a, a_at), (b, b_at) in pairwise(touches):
-                add(a, b, "dribble", a_at, b_at)
+                if b > a:
+                    self.add(a, b, "dribble", hold.track, a_at, b_at)
             at = up
         if at < end or not groups:
-            add(at, end, "held", body(at), body(end))
-
-    def thump(self, t: float) -> float:
-        near = min(self.thumps, key=lambda s: abs(s - t), default=math.inf)
-        return near if abs(near - t) <= THUMP_S else t
+            keep(at, end)
 
     def on_floor(self, row: int) -> Contact | None:
         view = self.sight.views[row]
@@ -665,12 +521,13 @@ class _Finder:
         err = math.hypot(floor_error(view, self.sight.px[row], PIXEL), 0.3)
         return Contact("floor", (x, y, BALL_R), err) if math.isfinite(x + y + err) else None
 
-    def bounce(self, row: int, track: int) -> tuple[float, Contact]:
+    def bounce(self, row: int, hold: _Hold) -> tuple[float, Contact]:
+        t = float(self.t[row])
         contact = self.on_floor(row)
-        x, y, err = (float(v) for v in self.spot[track][row])
+        x, y, err = (float(v) for v in self.spot[hold.track][row])
         if contact is None or math.dist(contact.xyz[:2], (x, y)) > 2 * HOLD_REACH:
             contact = Contact("floor", (x, y, BALL_R), math.hypot(2.0, err))
-        return self.thump(float(self.t[row])), contact
+        return t, replace(contact, err_ft=max(contact.err_ft, hold.off(t)))
 
     # Between holds
 
@@ -679,7 +536,7 @@ class _Finder:
             return
         hold = self.touch_between(i + 1 if a else i, j - 1 if b else j)
         if hold:
-            self.held(hold)
+            self.all_holds.append(hold)
             self.free(i, hold.first, a, hold)
             self.free(hold.last, j, hold, b)
         else:
@@ -703,111 +560,140 @@ class _Finder:
                 if long < TOUCH_S:
                     continue
                 worth = long / (1 + float(self.miss[track][run].mean()))
-                if (best is None or worth > best[0]) and _arc(self.sight, run, [], self.g).off > 2:
+                if (best is None or worth > best[0]) and _arc(self.sight, run, []).off > 2:
                     first, last = int(run[0]), int(run[-1])
-                    best = worth, _Hold(track, first, last, first, UNSURE_FT)
+                    best = worth, _Hold(track, first, last, first, GUESS_FT)
         return best[1] if best else None
 
-    def flight(self, i: int, j: int, a: _Hold | None, b: _Hold | None) -> None:
+    def flight(
+        self, i: int, j: int, a: _Hold | None, b: _Hold | None, until: float | None = None
+    ) -> None:
+        """What happened between two holds. `until` is when the ball was next seen, if that is
+        after row j."""
         rows = np.arange(i, j + 1)
         rows = rows[self.seen[rows]]
         if len(rows) < 2:
+            if b:
+                self.near_flight(b, float(self.t[b.first]), None, 1)
             return
         for p, q in pairwise(rows):
             gap = self.t[q] - self.t[p]
             sides = (rows <= p).sum(), (rows >= q).sum()
             if gap > LOST_S or (gap > GAP_S and min(sides) < 3):
-                self.flight(i, int(p), a, None)
-                self.flight(int(q), j, None, b)
+                self.flight(i, int(p), a, None, float(self.t[q]))
+                self.flight(int(q), j, None, b, until)
                 return
 
-        nodes: list[tuple[float, Contact | None]] = [
-            (float(self.t[rows[0]]), self.hands(a, i) if a and rows[0] == i else None),
-            (float(self.t[rows[-1]]), self.hands(b, j) if b and rows[-1] == j else None),
-        ]
-        nodes[1:1] = self.through(rows)
-        times = [t for t, _ in nodes]
-        for start, end in pairwise(times):
-            inside = rows[(self.t[rows] >= start) & (self.t[rows] <= end)]
-            nodes += self.breaks(inside)
-        nodes.sort(key=lambda n: n[0])
+        first, last = float(self.t[rows[0]]), float(self.t[rows[-1]])
+        start = self.hands(a, i) if a and rows[0] == i else None
+        end = self.hands(b, j) if b and rows[-1] == j else None
+        broken = self.breaks(rows)
+        nodes = [(first, start), *broken, (last, end)]
+        if a:
+            self.near_flight(a, first, nodes[1], -1)
+        if b:
+            self.near_flight(b, last, nodes[-2], 1)
 
         hoop = [t for t, c in nodes if c and c.kind in ("rim", "board")]
-        until = max(hoop, default=-math.inf)
+        shot = max(hoop, default=-math.inf)
         if not hoop:
             for rim in self.rims.values():
                 far = self.sight.from_point(rim)[rows]
                 if far.min() <= 2.5:  # only a ball about rim high is in line with a rim
-                    until = max(until, float(self.t[rows[far.argmin()]]))
+                    shot = max(shot, float(self.t[rows[far.argmin()]]))
+            if start:
+                free = rows[self.t[rows] <= nodes[1][0]]
+                # A ball that was stopped on the way was still thrown where it was going.
+                limit = math.inf if broken else (until or last) + 0.2
+                shot = max(shot, self.comes_down(free, (first, start), limit))
         rest: BallState = "pass" if a and b and a.track != b.track and not hoop else "loose"
-        for (start, start_at), (end, end_at) in pairwise(nodes):
-            if end > start:
-                state: BallState = "shot" if start < until else rest
-                self.out.append(Segment(start, end, state, None, start_at, end_at))
+        for (t, touch), (u, next_touch) in pairwise(nodes):
+            if u > t:
+                self.add(t, u, "shot" if t < shot else rest, None, touch, next_touch)
 
-    def through(self, rows: Any) -> list[tuple[float, Contact | None]]:
-        """The ball seen dropping through a rim: at the rim, then lower in line with the net.
+    def near_flight(
+        self, hold: _Hold, t: float, other: tuple[float, Contact | None] | None, way: int
+    ) -> None:
+        """Allows for a ball that looks to be in his hands but is still coming (way 1), or already
+        gone (way -1), along the camera's line of sight. `other` is the far end of the flight."""
+        mark = abs(float(self.t[hold.seed]) - t)
+        if not mark:
+            return  # at Astra's mark he has it
+        if other is None or other[1] is None:
+            start = end = GUESS_FT
+            long = TOUCH_S
+        else:
+            here = self.hands(hold, hold.first if way > 0 else hold.last)
+            left = math.dist(here.xyz, other[1].xyz) - PASS_SPEED * abs(t - other[0])
+            start, end = max(HOLD_REACH, left), 0.0  # it came into reach, not yet into his hands
+            long = start / PASS_SPEED
+        if mark < long:
+            long, end = mark, start + (end - start) * mark / long
+        away = (t, start, t + long, end) if way > 0 else (t - long, end, t, start)
+        hold.away.append(away)
 
-        A ball in front of or behind the rim looks the same from one camera, but only a net slows
-        it. If one free flight explains both sides, nothing is claimed here, and the flight's
-        own ends decide how close it came.
-        """
+    def comes_down(self, rows: Any, start: tuple[float, Contact], limit: float) -> float:
+        """When a throw drops to rim height by a rim, going by how it left the hands."""
+        if len(rows) < 3:
+            return -math.inf
+        arc = _arc(self.sight, rows, [start])
         for x, y, z in self.rims.values():
-            miss, high = self.sight.beside(x, y)
-            for p, q in pairwise(rows):
-                if self.t[q] - self.t[p] > 0.2 or not high[p] >= z > high[q]:
-                    continue
-                part = float((high[p] - z) / (high[p] - high[q]))
-                if miss[p] + (miss[q] - miss[p]) * part > 0.6:
-                    continue
-                net = [
-                    int(r)
-                    for r in rows
-                    if q <= r
-                    and self.t[r] <= self.t[p] + 0.35
-                    and miss[r] <= 0.9
-                    and z - 3 <= high[r] <= z - 0.7
-                ]
-                # Not so long after that the ball could have reached the floor.
-                near = rows[(self.t[rows] >= self.t[p] - 0.5) & (self.t[rows] <= self.t[p] + 0.3)]
-                whole, above, below = (
-                    _arc(self.sight, part_rows, [], self.g).cost
-                    for part_rows in (near, near[near <= p], near[near > p])
-                )
-                if net and whole > above + below + BREAK_COST:
-                    out = net[0]
-                    crossed = float(self.t[p] + (self.t[q] - self.t[p]) * part)
-                    return [
-                        (crossed, Contact("rim", (x, y, z), 0.4)),
-                        (float(self.t[out]), Contact("rim", (x, y, float(high[out])), 0.6)),
-                    ]
-        return []
+            rise = arc.p[5]
+            height = rise**2 + 2 * GRAVITY * (arc.p[2] - z)
+            if height < 0:
+                continue
+            t = arc.t0 + float(rise + math.sqrt(height)) / GRAVITY
+            if not start[0] < t <= limit:
+                continue
+            away = arc.at(t)[:2] - (x, y)
+            # Along the camera's line the arc is known far less well than across it.
+            spread = arc.spread(t)[:2, :2] + np.eye(2) * 4
+            if np.hypot(*away) <= NEAR_RIM or away @ np.linalg.solve(spread, away) <= 6:
+                return t
+        return -math.inf
+
+    def split(self, rows: Any) -> int | None:
+        """Where two flights explain the rows much better than one, if anywhere."""
+        if len(rows) < 5:
+            return None
+        whole = _arc(self.sight, rows, []).cost
+        if whole <= BREAK_COST:
+            return None
+        costs = [
+            _arc(self.sight, rows[:k], []).cost + _arc(self.sight, rows[k:], []).cost
+            for k in range(2, len(rows) - 1)
+        ]
+        best = int(np.argmin(costs))
+        return best + 2 if costs[best] + BREAK_COST < whole else None
+
+    def cuts(self, rows: Any) -> list[int]:
+        if len(rows) > 1 and self.t[rows[-1]] - self.t[rows[0]] > FLIGHT_S:
+            k: int | None = len(rows) // 2  # no one arc covers this, and trying all is slow
+        else:
+            k = self.split(rows)
+        if k is None:
+            return []
+        return [*self.cuts(rows[:k]), k, *(k + more for more in self.cuts(rows[k:]))]
 
     def breaks(self, rows: Any) -> list[tuple[float, Contact | None]]:
         """Moments where one free flight cannot explain the path, and what was touched there."""
-        if len(rows) < 5:
-            return []
-        whole = _arc(self.sight, rows, [], self.g)
-        if whole.cost <= BREAK_COST:
-            return []
-        splits = [
-            (_arc(self.sight, rows[:k], [], self.g), _arc(self.sight, rows[k:], [], self.g), k)
-            for k in range(2, len(rows) - 1)
-        ]
-        left, right, k = min(splits, key=lambda s: s[0].cost + s[1].cost)
-        if left.cost + right.cost + BREAK_COST >= whole.cost:
-            return []
-        before, after = int(rows[k - 1]), int(rows[k])
-        t, contact = (float(self.t[before]) + float(self.t[after])) / 2, None
-        if self.t[after] - self.t[before] <= 0.2:
-            t, contact = self.touched(rows[:k], rows[k:], left, right)
-        return [*self.breaks(rows[:k]), (t, contact), *self.breaks(rows[k:])]
+        at = [0]
+        found = [*self.cuts(rows), len(rows)]
+        for _, after in pairwise(found):
+            # The first cuts were made with later touches still mixed in, so place each again.
+            k = self.split(rows[at[-1] : after])
+            if k is not None:
+                at.append(at[-1] + k)
+        at.append(len(rows))
+        pieces = [rows[a:b] for a, b in pairwise(at)]
+        return [self.touched(a, b) for a, b in pairwise(pieces)]
 
-    def touched(
-        self, before: Any, after: Any, left: _Arc, right: _Arc
-    ) -> tuple[float, Contact | None]:
+    def touched(self, before: Any, after: Any) -> tuple[float, Contact | None]:
         """When two flights meet, and the rim, board or floor there if both flights allow it."""
         a, b = int(before[-1]), int(after[0])
+        if self.t[b] - self.t[a] > 0.2:
+            return float(self.t[a] + self.t[b]) / 2, None
+        left, right = _arc(self.sight, before, []), _arc(self.sight, after, [])
         eye = self.sight.eye[a]
 
         def ray(arc: _Arc, t: float) -> Floats:
@@ -815,14 +701,14 @@ class _Finder:
             return np.asarray(way / np.linalg.norm(way))
 
         times = np.linspace(self.t[a], self.t[b], 9)
-        t = float(min(times, key=lambda s: _angle(ray(left, s), ray(right, s))))
+        t = float(min(times, key=lambda s: angle(ray(left, s), ray(right, s))))
         way = ray(left, t) + ray(right, t)
         way /= np.linalg.norm(way)
 
         def allowed(contact: Contact, at: float) -> bool:
             sides = ((before, left), (after, right))
             return all(
-                _arc(self.sight, rows, [(at, contact)], self.g).cost <= free.cost + 10
+                _arc(self.sight, rows, [(at, contact)]).cost <= free.cost + 10
                 for rows, free in sides
             )
 
@@ -834,7 +720,7 @@ class _Finder:
             # Off the glass the ball still has to get to the rim.
             if board and (off > 1.3 or later < off - 0.3) and allowed(board, t):
                 return t, board
-            on_rim = Contact("rim", rim, 0.8)
+            on_rim = Contact("rim", rim, 2.0)  # the ring, the net, or a hand just in front of it
             if off <= 1.3 and allowed(on_rim, t):
                 return t, on_rim
 
@@ -846,10 +732,10 @@ class _Finder:
         if down and view and way[2] < 0:
             x, y, z = eye + way * (BALL_R - eye[2]) / way[2]
             err = math.hypot(floor_error(view, self.sight.px[a], PIXEL), 0.5)
-            if -6 <= x <= 90 and -6 <= y <= 56 and math.isfinite(err):
+            if _over_court(x, y) and math.isfinite(err):
                 floor = Contact("floor", (float(x), float(y), float(z)), err)
                 if allowed(floor, t):
-                    return self.thump(t), floor
+                    return t, floor
         return t, None
 
     def board(self, rim: Point, eye: Floats, way: Floats, sharp: float) -> Contact | None:
@@ -863,7 +749,7 @@ class _Finder:
         _, y, z = eye + along * way
         if abs(y - rim[1]) > 3.3 or not rim[2] + 0.6 <= z <= 13.3:
             return None
-        err = math.hypot(0.5, sharp * along / abs(way[0]))
+        err = math.hypot(2.0, sharp * along / abs(way[0]))
         return Contact("board", (float(plane), float(y), float(z)), float(err))
 
 
@@ -873,7 +759,6 @@ def segment(
     rims: Mapping[str, Point],
     views: Sequence[View],
     anchors: Sequence[Anchor] = (),
-    sounds: Iterable[Sound] = (),
     rate: float = 1.0,
 ) -> list[Segment]:
     """Holds, dribbles and flights, with what the ball touched at each end.
@@ -883,79 +768,7 @@ def segment(
     """
     if not path:
         return []
-    return _Finder(path, people, rims, views, anchors, sounds, rate).run()
-
-
-# --- Sound
-
-
-def sounds(video: Path, start_s: float, end_s: float) -> list[Sound]:
-    """Thumps (ball on floor) and whistles in start_s <= time < end_s, on the video's clock."""
-    rate = 16000
-    base = start_s - 0.5  # so that a sound right at the start still has a before
-    wave = np.zeros(max(0, math.ceil((end_s - base) * rate)), np.float32)
-    with av.open(str(video)) as container:
-        if not container.streams.audio or not len(wave):
-            return []
-        stream = container.streams.audio[0]
-        first = float((stream.start_time or 0) * (stream.time_base or 0))
-        if base > first + 1:
-            container.seek(int((base - 1) * av.time_base))
-            stream = container.streams.audio[0]
-        resampler = av.AudioResampler("fltp", "mono", rate)
-        for frame in container.decode(stream):
-            if frame.time is not None and frame.time >= end_s:
-                break
-            for part in resampler.resample(frame):
-                if part.time is None:
-                    continue
-                at = round((part.time - base) * rate)
-                data = part.to_ndarray()[0][max(0, -at) :]
-                at = max(at, 0)
-                data = data[: max(0, len(wave) - at)]
-                wave[at : at + len(data)] = data
-    found: list[Sound] = [(base + t, "thump") for t in _thumps(wave, rate)]
-    found += [(base + t, "whistle") for t in _whistles(wave, rate)]
-    return sorted(s for s in found if start_s <= s[0] < end_s)
-
-
-def _thumps(wave: npt.NDArray[np.float32], rate: int) -> list[float]:
-    """Sudden rises of the loudness between 50 and 300 Hz."""
-    low = sosfilt(butter(2, (50, 300), "bandpass", fs=rate, output="sos"), wave)
-    step = rate // 100
-    count = len(low) // step
-    loud = np.sqrt((low[: count * step].reshape(count, step) ** 2).mean(1)) + 1e-4
-    out: list[float] = []
-    for i in range(10, count - 3):
-        before = float(np.median(loud[i - 10 : i]))
-        peak = float(loud[i : i + 3].max())
-        # The first loud 10 ms step, with the peak right behind it.
-        rises = loud[i] > 3 * before and peak > 5 * before and peak > 0.005
-        if rises and (not out or i / 100 - out[-1] > 0.15):
-            out.append(i / 100)
-    return out
-
-
-def _whistles(wave: npt.NDArray[np.float32], rate: int) -> list[float]:
-    """A steady tone between 2 and 4.5 kHz for a quarter of a second or more."""
-    if len(wave) < 1024:
-        return []
-    pitch, times, power = spectrogram(wave, rate, nperseg=1024, noverlap=768)
-    heard = power[pitch >= 300]
-    band = power[(pitch >= 2000) & (pitch <= 4500)]
-    peak = band.argmax(0)
-    # A tone is a few of the 16 Hz bins wide.
-    near = np.abs(np.arange(len(band))[:, None] - peak) <= 6
-    tone = (band * near).sum(0) > 0.5 * heard.sum(0) + 1e-12
-    need = math.ceil(0.25 / float(times[1] - times[0])) if len(times) > 1 else 1
-    out: list[float] = []
-    run = 0
-    for i in range(len(times)):
-        steady = run == 0 or abs(int(peak[i]) - int(peak[i - 1])) <= 12
-        run = (run + 1 if steady else 1) if tone[i] else 0
-        if run == need:
-            out.append(float(times[i - need + 1]))
-    return out
+    return _Finder(path, people, rims, views, anchors, rate).run()
 
 
 # --- All together
@@ -977,7 +790,6 @@ def _bounced(seg: Segment, t: float) -> tuple[Point, float]:
 def ball_track(
     candidates: Mapping[float, list[Box]],
     anchors: Sequence[Anchor],
-    sounds: Iterable[Sound],
     people: Mapping[int, list[Position]],
     rims: Mapping[str, Point],
     views: Sequence[View],
@@ -991,12 +803,34 @@ def ball_track(
     """
     views = sorted(views, key=lambda v: v.t)
     path = choose_path(candidates, views, anchors)
-    segments = segment(path, people, rims, views, anchors, sounds, rate)
+    segments = segment(path, people, rims, views, anchors, rate)
     times = [p[0] for p in path]
     seen_at = {p[0]: p[3] for p in path}
     flights: dict[float, BallPoint] = {}
     holds: dict[float, BallPoint] = {}
+    touches = [
+        (t, c)
+        for seg in segments
+        for t, c in ((seg.start, seg.start_at), (seg.end, seg.end_at))
+        if c is not None
+    ]
+
+    def hint(t: float) -> Contact | None:
+        """Between the touches before and after, for the loose end of a flight."""
+        i = bisect_left(touches, t, key=lambda touch: touch[0])
+        beside = touches[max(i - 1, 0) : i + 1]
+        if not beside:
+            return None
+        at = [touch[0] for touch in beside]
+        x, y = (float(np.interp(t, at, [c.xyz[k] for _, c in beside])) for k in (0, 1))
+        err = PASS_SPEED * rate * min(abs(t - s) for s in at)
+        return Contact("hands", (x, y, 6.0), min(max(err, GUESS_FT), 15.0))
+
+    guessed = False  # since a touch of rim or board that only the path speaks for
     for seg in segments:
+        guessed = seg.holder is None and (
+            guessed or (seg.start_at is not None and seg.start_at.kind in ("rim", "board"))
+        )
         inside = path[bisect_left(times, seg.start) : bisect_left(times, seg.end)]
         inside += [p for p in path[bisect_left(times, seg.end) :][:1] if p[0] == seg.end]
         if seg.holder is None:
@@ -1005,8 +839,18 @@ def ball_track(
                 if t not in seen_at:
                     px, py = (float(np.interp(t, times, [p[k] for p in path])) for k in (1, 2))
                     points.append((t, px, py, False))
-            flown = fly(sorted(points), seg.start_at, seg.end_at, views, rate)
+            flown = _flown(
+                sorted(points),
+                (seg.start_at, seg.end_at),
+                (hint(seg.start), hint(seg.end)),
+                views,
+                rate,
+            )
             for point in flown:
+                # The touch itself is as much a guess: the ball may have been above or below.
+                touched = seg.end_at and seg.end_at.kind in ("rim", "board")
+                if guessed or (touched and point.t == flown[-1].t):
+                    point = replace(point, z=None, err_ft=max(point.err_ft, GUESS_FT), seen=False)
                 old = flights.get(point.t)
                 # Two flights share the touch between them; the surer one places it.
                 if old is None or point.err_ft < old.err_ft:
@@ -1045,7 +889,7 @@ def ball_track(
         if not _disputed(path, anchor, views):
             continue
         for t, point in known.items():
-            if abs(t - anchor.t) <= DOUBT_S:
-                err = max(point.err_ft, UNSURE_FT + 0.5)
+            if abs(t - anchor.t) * rate <= DOUBT_S:
+                err = max(point.err_ft, GUESS_FT)
                 known[t] = replace(point, err_ft=err, seen=False)
     return [known[t] for t in sorted(known)]
