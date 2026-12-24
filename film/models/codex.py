@@ -28,28 +28,33 @@ from pydantic import BaseModel, ValidationError
 
 MODEL = "gpt-6.3-astra"  # named every time: the owner's default is another model
 TIMEOUT_S = 180.0
+LOGIN_TIMEOUT_S = 60.0  # `login status` asks no model, but a slow PC takes a while
 MOST_AT_ONCE = 8
-CLIMB_AFTER = 10  # successes in a row before the limit doubles back
+CLIMB_AFTER = 10  # successes since the last pushback before the limit doubles
 MOST_PUSHBACKS = 3  # waits on a busy service before handing the wait to the job runner
 BACKOFF_S = 5.0  # first wait after a pushback; doubles each time
 
-# What Codex prints on its error stream, matched only when it failed. Most are copied from
-# codex 0.178.0; the task report says which are guesses.
+# What Codex prints on its error stream, matched only when it failed. Everything above a
+# "guessed" line was copied from the codex 0.178.0 program; what is below it was not found there.
 PLAN_LIMIT = re.compile(
     r"hit your usage limit|usage limit reached|reached your usage limit|out of credits"
     r"|hit your spend cap|reached your spend limit|reached its spend limit"
-    r"|reached your workspace credit limit|quota exceeded\. check your plan|insufficient_quota"
-    r"|usage_limit_reached",
+    r"|reached your workspace credit limit|quota exceeded\. check your plan"
+    # guessed
+    r"|insufficient_quota|usage_limit_reached",
     re.IGNORECASE,
 )
 SIGNED_OUT = re.compile(
-    r"not logged in|not signed in|sign in again|log in again|could not be refreshed"
-    r"|codex login|no codex credentials|401 unauthorized",
+    r"not logged in|sign in again|could not be refreshed|codex login|no codex credentials"
+    # guessed
+    r"|not signed in|log in again|401 unauthorized",
     re.IGNORECASE,
 )
 PUSHBACK = re.compile(
-    r"rate.?limit|too many requests|overloaded|server_overloaded|at capacity"
-    r"|capacity (is )?unavailable|experiencing high (demand|load)",
+    r"rate.?limit|overloaded|server_overloaded|at capacity"
+    r"|capacity (is )?unavailable|experiencing high (demand|load)"
+    # guessed
+    r"|too many requests",
     re.IGNORECASE,
 )
 # "Try again at 3:05 PM." or "... at Dec 27th, 2026 3:05 PM.", in local time.
@@ -267,7 +272,7 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
-def _run(args: list[str], folder: Path, prompt: str = "") -> tuple[int | None, str]:
+def _run(args: list[str], folder: Path, timeout: float, prompt: str = "") -> tuple[int | None, str]:
     """Exit code (None on timeout) and what was printed. Files, not pipes, so nothing blocks."""
     (folder / "stdin").write_text(prompt, encoding="utf-8")
     log = folder / "log"
@@ -283,7 +288,7 @@ def _run(args: list[str], folder: Path, prompt: str = "") -> tuple[int | None, s
             start_new_session=True,
         )
         try:
-            code: int | None = process.wait(TIMEOUT_S)
+            code: int | None = process.wait(timeout)
         except subprocess.TimeoutExpired:
             _kill(process)
             code = None
@@ -300,13 +305,16 @@ def _retry_at(printed: str) -> datetime | None:
     day, year, clock = found.groups()
     now = datetime.now()
     clock = " ".join(clock.split())
-    if day:
-        when = datetime.strptime(f"{day} {year} {clock}", "%b %d %Y %I:%M %p")
-    else:
-        when = datetime.combine(now.date(), datetime.strptime(clock, "%I:%M %p").time())
-        if when < now - timedelta(minutes=1):
-            when += timedelta(days=1)
-    return when.astimezone()
+    try:
+        if day:
+            when = datetime.strptime(f"{day} {year} {clock}", "%b %d %Y %I:%M %p")
+        else:
+            when = datetime.combine(now.date(), datetime.strptime(clock, "%I:%M %p").time())
+            if when < now - timedelta(minutes=1):
+                when += timedelta(days=1)
+        return when.astimezone()
+    except (ValueError, OverflowError, OSError):  # not a time, or one no clock can hold
+        return None
 
 
 def _attempt(
@@ -315,7 +323,7 @@ def _attempt(
     """One run in an empty folder: exit code, the answer file, the error stream."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
         folder = Path(name)
-        code, status = _run([program, "login", "status"], folder)
+        code, status = _run([program, "login", "status"], folder, LOGIN_TIMEOUT_S)
         if code is None:
             return None, b"", status
         if code != 0 or "Logged in using ChatGPT" not in status:
@@ -330,7 +338,7 @@ def _attempt(
             copy = f"{i}{'.jpg' if image.suffix.lower() in ('.jpg', '.jpeg') else '.png'}"
             shutil.copyfile(image, folder / copy)
             args += ["-i", copy]
-        code, printed = _run(args, folder, prompt)
+        code, printed = _run(args, folder, TIMEOUT_S, prompt)
         answer = folder / "answer.json"
         return code, answer.read_bytes() if answer.exists() else b"", printed
 

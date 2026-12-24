@@ -150,6 +150,19 @@ def test_retry_time_without_a_date_is_the_next_such_time() -> None:
 
 
 @pytest.mark.parametrize(
+    "when",
+    ["0:00 PM", "Abc 3rd, 2026 3:05 PM", "Feb 30th, 2026 3:05 PM", "Dec 31st, 9999 11:59 PM"],
+)
+def test_a_retry_time_that_makes_no_sense_is_left_out(fake_codex: Fake, when: str) -> None:
+    err = f"ERROR: You've hit your usage limit. Try again at {when}."
+    fake_codex.answer({"code": 1, "err": err})
+    with pytest.raises(PlanLimit) as limit:
+        ask("hi", [], Whistle)
+    if "9999" not in when:  # a real date: some systems can place it, some cannot
+        assert limit.value.retry_at is None
+
+
+@pytest.mark.parametrize(
     "login",
     ["Not logged in", "Logged in using an API key - sk-proj-***ABCDE"],
 )
