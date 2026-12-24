@@ -1,0 +1,240 @@
+"""Detector mapping and model fetching, with a fake ONNX session: no weights needed."""
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import cv2
+import numpy as np
+import pytest
+
+from film.domain.types import Box
+from film.vision import detect
+from film.vision.detect import Detector, detect_chunk
+from tools.fetch_models import fetch
+
+PEOPLE = {0: "ball", 1: "player", 2: "referee"}
+STD = np.array([0.229, 0.224, 0.225])
+MEAN = np.array([0.485, 0.456, 0.406])
+
+Found = tuple[tuple[float, float, float, float], int, float]  # cx cy w h, class column, score
+
+
+class Fake:
+    """A session that answers with fixed finds, or with whatever `see` finds in its input."""
+
+    def __init__(self, classes: dict[int, str] = PEOPLE, size: int = 576) -> None:
+        self.classes, self.size = classes, size
+        self.found: list[Found] = []
+        self.see: Callable[[np.ndarray[Any, Any]], list[Found]] | None = None
+        self.blobs: list[np.ndarray[Any, Any]] = []
+
+    def returns(self, cx: float, cy: float, w: float, h: float, kind: str, conf: float) -> None:
+        column = next(i for i, name in self.classes.items() if name == kind)
+        self.found.append(((cx, cy, w, h), column, conf))
+
+    def get_inputs(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(shape=[1, 3, self.size, self.size])]
+
+    def get_modelmeta(self) -> SimpleNamespace:
+        return SimpleNamespace(custom_metadata_map={"film.classes": json.dumps(self.classes)})
+
+    def run(self, names: list[str], feeds: dict[str, np.ndarray[Any, Any]]) -> list[Any]:
+        assert names == ["dets", "labels"]
+        blob = feeds["input"]
+        assert blob.shape == (1, 3, self.size, self.size) and blob.dtype == np.float32
+        self.blobs.append(blob)
+        found = self.see(blob) if self.see else self.found
+        boxes = np.zeros((1, 8, 4), np.float32)
+        columns = len(self.classes) + 1  # one more than named: rfdetr's background
+        logits = np.full((1, 8, columns), -12.0, np.float32)
+        for query, (box, column, conf) in enumerate(found):
+            boxes[0, query] = box
+            logits[0, query, column] = np.log(conf / (1 - conf))
+        return [boxes, logits]
+
+
+def white(blob: np.ndarray[Any, Any]) -> list[Found]:
+    """A "ball" wherever the input has white pixels, as fractions of the input."""
+    picture = blob[0].transpose(1, 2, 0) * STD + MEAN
+    ys, xs = np.nonzero(picture.min(axis=2) > 0.5)
+    if not len(xs):
+        return []
+    size = blob.shape[2]
+    x1, x2, y1, y2 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+    box = ((x1 + x2) / 2 / size, (y1 + y2) / 2 / size, (x2 - x1) / size, (y2 - y1) / size)
+    return [(box, 0, 0.8)]
+
+
+@pytest.fixture
+def fake() -> Fake:
+    return Fake()
+
+
+def picture(*balls: tuple[int, int]) -> np.ndarray[Any, np.dtype[np.uint8]]:
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    for x, y in balls:
+        frame[max(y - 10, 0) : y + 10, max(x - 10, 0) : x + 10] = 255
+    return frame
+
+
+def centre(box: Box) -> tuple[float, float]:
+    return (box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2
+
+
+def test_boxes_return_to_full_frame_pixels(fake: Fake) -> None:
+    fake.returns(cx=0.5, cy=0.5, w=0.1, h=0.2, kind="player", conf=0.9)
+    b = Detector.from_sessions(fake).people(picture())[0]
+    assert (b.x1, b.y1, b.x2, b.y2) == pytest.approx((864, 432, 1056, 648), abs=1)
+    assert b.kind == "player" and b.conf == pytest.approx(0.9)
+
+
+def test_input_is_rgb_with_imagenet_normalisation(fake: Fake) -> None:
+    red = np.zeros((1080, 1920, 3), np.uint8)
+    red[:, :, 2] = 255  # BGR
+    Detector.from_sessions(fake).people(red)
+    assert fake.blobs[0][0, :, 0, 0] == pytest.approx((np.array([1, 0, 0]) - MEAN) / STD, abs=1e-5)
+
+
+def test_each_kind_has_its_own_floor_and_background_is_ignored(fake: Fake) -> None:
+    fake.returns(0.2, 0.2, 0.1, 0.1, "ball", 0.2)
+    fake.returns(0.5, 0.5, 0.1, 0.1, "player", 0.2)
+    fake.found.append(((0.7, 0.7, 0.1, 0.1), 3, 0.99))
+    assert [b.kind for b in Detector.from_sessions(fake).people(picture())] == ["ball"]
+
+
+def test_details_come_from_their_own_model_and_size(fake: Fake) -> None:
+    details = Fake({0: "ball", 1: "number", 2: "player", 3: "referee", 4: "rim"}, size=384)
+    for kind in ("ball", "number", "player", "rim"):
+        details.returns(0.5, 0.5, 0.1, 0.1, kind, 0.9)
+    found = Detector.from_sessions(fake, details=details).details(picture())
+    assert [b.kind for b in found] == ["number", "rim"]
+
+
+@pytest.mark.parametrize("near, ball", [((5, 5), (30, 40)), ((1919, 1079), (1890, 1050))])
+def test_ball_crop_maps_back_and_stays_inside_the_frame(
+    fake: Fake, near: tuple[float, float], ball: tuple[int, int]
+) -> None:
+    fake.see = white
+    found = Detector.from_sessions(fake).ball(picture(ball), near)
+    assert len(fake.blobs) == 1
+    assert [centre(b) for b in found] == [pytest.approx(ball, abs=1)]
+    # A crop hanging over the edge would be squeezed: the 20 px ball would no longer be 20 px.
+    assert found[0].x2 - found[0].x1 == pytest.approx(20, abs=2)
+
+
+def test_same_ball_seen_in_two_crops_is_returned_once(fake: Fake) -> None:
+    fake.see = white
+    found = Detector.from_sessions(fake).ball(picture((960, 540)), None)
+    assert len(fake.blobs) == 4
+    assert [centre(b) for b in found] == [pytest.approx((960, 540), abs=2)]
+
+
+def test_the_whole_frame_is_searched_without_a_place_to_start(fake: Fake) -> None:
+    fake.see = white
+    detector = Detector.from_sessions(fake)
+    for ball in [(20, 20), (1900, 20), (20, 1060), (1900, 1060)]:
+        assert [centre(b) for b in detector.ball(picture(ball), None)] == [
+            pytest.approx(ball, abs=2)
+        ]
+
+
+class Pose(Fake):
+    def __init__(self, column: int) -> None:
+        super().__init__({column: "person"})
+        self.column = column
+
+    def run(self, names: list[str], feeds: dict[str, np.ndarray[Any, Any]]) -> list[Any]:
+        assert names == ["dets", "labels", "keypoints"]
+        logits = np.full((1, 4, 2), -12.0, np.float32)
+        logits[0, 1, self.column] = 3.0
+        keypoints = np.zeros((1, 4, 2 * 17, 8), np.float32)
+        first = self.column * 17
+        keypoints[0, 1, first + 15, :3] = 0.25, 0.9, 2.0  # left ankle
+        keypoints[0, 1, first + 16, :3] = 0.3, 0.8, 0.0  # right ankle
+        return [np.zeros((1, 4, 4), np.float32), logits, keypoints]
+
+
+@pytest.mark.parametrize("column", [0, 1])  # rfdetr has both a person-first and a background-first
+def test_ankles_in_full_frame_pixels(fake: Fake, column: int) -> None:
+    found = Detector.from_sessions(fake, pose=Pose(column)).ankles(picture())
+    left, right, conf = found[0]
+    assert len(found) == 1
+    assert left == pytest.approx((480, 972)) and right == pytest.approx((576, 864))
+    assert conf == pytest.approx(0.5)  # the less sure of the two
+
+
+def test_each_model_runs_at_its_rate_over_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    passes = []
+
+    def frames(path: Path, start_s: float, end_s: float) -> Any:
+        passes.append(path)
+        frame = picture()
+        return ((start_s + i / 30, frame) for i in range(60))
+
+    monkeypatch.setattr(detect, "frames", frames)
+    fake = Fake()
+    fake.returns(0.5, 0.5, 0.01, 0.01, "ball", 0.9)
+    crops: list[tuple[float, float] | None] = []
+
+    class Spy(Detector):
+        def ball(self, frame: Any, near: tuple[float, float] | None) -> list[Box]:
+            crops.append(near)
+            return super().ball(frame, near)
+
+    pose = Pose(0)
+    seen = list(detect_chunk(Spy.from_sessions(fake, pose=pose), Path("game.mp4"), 90.0, 92.0))
+
+    assert len(passes) == 1 and len(seen) == 60
+    assert sum(s.people is not None for s in seen) == 30
+    assert sum(s.details is not None for s in seen) == 4
+    assert sum(s.ankles is not None for s in seen) == 10
+    # The crop follows the ball found before, and the whole frame is searched twice a second.
+    assert [i for i, near in enumerate(crops) if near is None] == [0, 15, 30, 45]
+
+
+def test_providers_prefer_directml_then_coreml(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed = ["CPUExecutionProvider", "AzureExecutionProvider", "DmlExecutionProvider"]
+    monkeypatch.setattr(detect.ort, "get_available_providers", lambda: installed)
+    assert detect.providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+
+def test_main_prints_counts_and_time(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake.returns(0.5, 0.5, 0.1, 0.1, "player", 0.9)
+    detector = Detector.from_sessions(fake, pose=Pose(0))
+    monkeypatch.setattr(detect, "Detector", lambda *paths: detector)
+    cv2.imwrite(str(tmp_path / "a.jpg"), picture())
+    detect.main([str(tmp_path / "a.jpg")])
+    out = capsys.readouterr().out
+    assert "people: 1 player" in out and "ankles: 1" in out and " ms" in out
+
+
+def test_fetch_records_a_new_file_and_refuses_a_changed_one(tmp_path: Path) -> None:
+    source, dest, lock = tmp_path / "source", tmp_path / "models" / "w.pth", tmp_path / "lock.json"
+    source.write_bytes(b"weights")
+
+    fetch(source.as_uri(), dest, "a/w.pth", lock)
+    assert dest.read_bytes() == b"weights" and list(json.loads(lock.read_text())) == ["a/w.pth"]
+    fetch("file:///gone", dest, "a/w.pth", lock)  # already here and unchanged: nothing fetched
+
+    dest.write_bytes(b"tampered")
+    with pytest.raises(SystemExit, match="does not match"):
+        fetch(source.as_uri(), dest, "a/w.pth", lock)
+
+    dest.unlink()
+    source.write_bytes(b"other")
+    with pytest.raises(SystemExit, match="does not match"):
+        fetch(source.as_uri(), dest, "a/w.pth", lock)
+    assert list(dest.parent.iterdir()) == []  # nothing unchecked is left behind
+
+
+def test_fetch_checks_the_publishers_md5(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.write_bytes(b"weights")
+    with pytest.raises(SystemExit, match="MD5"):
+        fetch(source.as_uri(), tmp_path / "w.pth", "w.pth", tmp_path / "lock.json", md5="0" * 32)
+    assert not (tmp_path / "w.pth").exists() and not (tmp_path / "lock.json").exists()
