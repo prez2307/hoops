@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import Engine, select, text
+from sqlalchemy import Engine, delete, select, text
 from sqlalchemy.orm import Session
 
 from film.pipeline.db import Base, Event, Fix, Game, Run, Team, fix_event, open_db
@@ -248,7 +248,37 @@ def test_a_fix_on_a_chunk_edge_is_not_doubled(game: int, ctx: Context) -> None:
     run_game(game, [per_chunk(2, 30.4)], ctx, noop)  # now belongs to the next chunk
     assert events(ctx) == [(30.4, "light", 11, "fixed")]
     run_game(game, [per_chunk(3, 29.6)], ctx, noop)
-    assert events(ctx) == [(29.6, "light", 11, "fixed")]
+    # Chunk 0 saw the next chunk's fixed row still there and dropped its copy, so it comes
+    # back from the fix, at the time it was fixed at.
+    assert events(ctx) == [(29.5, "light", 11, "fixed")]
+
+
+def rerun_chunk(game: int, ctx: Context, step: Step, chunk: int) -> None:
+    """Forget one chunk's run, so only that chunk is done again."""
+    with Session(ctx.db) as session, session.begin():
+        session.execute(delete(Run).where(Run.chunk == chunk))
+    run_game(game, [step], ctx, noop)
+
+
+def test_rerunning_only_the_logging_chunk_does_not_double_a_moved_event(
+    game: int, ctx: Context
+) -> None:
+    other = shot(30.6, 8)  # already stored by the next chunk, so it is not the rerun's to remove
+    step = event_step(1, shot(29.5, 7), other, chunked=True)
+    run_game(game, [step], ctx, noop)
+    fix(ctx, 29.5, "t", 30.5)
+    rerun_chunk(game, ctx, step, 0)
+    assert events(ctx) == [(30.5, "light", 7, "fixed"), (30.6, "light", 8, "auto")]
+
+
+def test_an_event_relogged_across_the_edge_is_not_doubled(game: int, ctx: Context) -> None:
+    logged = shot(30.2, 7)
+    step = event_step(1, logged, chunked=True)
+    run_game(game, [step], ctx, noop)
+    fix(ctx, 30.2, "track", 11)
+    logged["t"] = 29.9  # now chunk 0's, while chunk 1's result is reused
+    rerun_chunk(game, ctx, step, 0)
+    assert events(ctx) == [(30.2, "light", 11, "fixed")]
 
 
 def test_only_event_fields_can_be_fixed(game: int, ctx: Context) -> None:
