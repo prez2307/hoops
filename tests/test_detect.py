@@ -256,6 +256,14 @@ def test_export_is_refused_when_onnx_disagrees_with_torch(export_onnx: ModuleTyp
         other[output][where] += 0.5
         with pytest.raises(SystemExit, match="pose.onnx differs"):
             export_onnx.compare("pose.onnx", torch_side, other)
+    broken = [np.full_like(a, np.nan) for a in torch_side]
+    one_spare = [boxes, logits.copy(), keypoints]
+    one_spare[1][0, 1, 0] = np.inf
+    for onnx_side in (broken, one_spare):
+        with pytest.raises(SystemExit, match="pose.onnx differs"):
+            export_onnx.compare("pose.onnx", torch_side, onnx_side)
+    with pytest.raises(SystemExit, match="pose.onnx differs"):
+        export_onnx.compare("pose.onnx", broken, torch_side)
 
 
 @pytest.mark.parametrize("name", ["Ball", "referee", "player"])
@@ -306,6 +314,15 @@ def test_fetch_records_a_new_file_and_refuses_a_changed_one(tmp_path: Path) -> N
     with pytest.raises(SystemExit, match="does not match"):
         fetch(source.as_uri(), dest, "a/w.pth", lock)
     assert list(dest.parent.iterdir()) == []  # nothing unchecked is left behind
+
+
+def test_fetch_says_what_it_records(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    dest, lock = tmp_path / "config.json", tmp_path / "lock.json"
+    dest.write_bytes(b"{}")  # already on disk, not in the lock
+    fetch("file:///unused", dest, "a/config.json", lock)
+    out = capsys.readouterr().out
+    assert "a/config.json" in out and json.loads(lock.read_text())["a/config.json"] in out
+    assert "commit lock.json" in out
 
 
 def test_fetch_checks_the_publishers_md5(tmp_path: Path) -> None:

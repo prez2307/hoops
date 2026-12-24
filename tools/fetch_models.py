@@ -53,6 +53,7 @@ def fetch(url: str, dest: Path, name: str, lock: Path, md5: str | None = None) -
     file.replace(dest)
     if name not in locked:
         lock.write_text(json.dumps(locked | {name: sha}, indent=2, sort_keys=True) + "\n")
+        print(f"recorded {name} sha256 {sha}: commit {lock.name}")
 
 
 def main() -> None:

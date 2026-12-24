@@ -53,12 +53,13 @@ def compare(name: str, torch_side: list[Any], onnx_side: list[Any]) -> None:
         return values
 
     expected, got = decoded(torch_side), decoded(onnx_side)
-    worst = 0.0
+    gaps: list[Any] = []
     for query in np.argsort(-expected[1].max(1))[:20]:
         match = np.abs(got[0] - expected[0][query]).max(1).argmin()
-        gaps = (np.abs(g[match] - e[query]).max() for e, g in zip(expected, got, strict=True))
-        worst = max(worst, *(float(gap) for gap in gaps))
-    if not worst <= TOLERANCE:  # also true of NaN
+        gaps += (np.abs(g[match] - e[query]).max() for e, g in zip(expected, got, strict=True))
+    worst = float(np.max(gaps))  # unlike max(), passes a NaN on
+    finite = all(np.isfinite(g).all() for g in got)  # also the queries nothing was matched to
+    if not (finite and worst <= TOLERANCE):
         raise SystemExit(f"{name} differs from the torch model by {worst:.4f}")
     print(f"{name}: matches torch within {worst:.2g}")
 
@@ -130,7 +131,8 @@ def export_people() -> None:
     with torch.no_grad():
         torch.onnx.export(
             Outputs().eval(),
-            (torch.from_numpy(image),),
+            # Not the picture it is checked on: anything the trace froze from it would pass.
+            (torch.zeros(1, 3, height, width),),
             str(path),
             input_names=["input"],
             output_names=["dets", "labels"],
@@ -175,6 +177,7 @@ def export_rfdetr(model: Any, size: int, name: str) -> Path:
             shape=(size, size),
             batch_size=1,
             opset_version=OPSET,
+            verbose=False,  # or it prints the whole graph
         )
         path = Path(written).replace(MODELS / name)
     # export() works on a copy, so this is still the model as loaded.
