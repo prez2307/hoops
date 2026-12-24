@@ -247,6 +247,7 @@ def test_export_is_refused_when_onnx_disagrees_with_torch(export_onnx: ModuleTyp
     boxes = np.array([[[0.2, 0.2, 0.1, 0.1], [0.7, 0.7, 0.1, 0.1]]], np.float32)
     logits = np.array([[[2.0, -9.0], [-9.0, 1.0]]], np.float32)
     keypoints = np.zeros((1, 2, 17, 8), np.float32)
+    keypoints[..., 2] = 2.0  # every point clearly visible
     torch_side = [boxes, logits, keypoints]
 
     # Rounding noise, and near-equal queries picked in the other order, are not a difference.
@@ -295,12 +296,66 @@ def test_half_precision_may_differ_by_more_but_not_by_much(export_onnx: ModuleTy
         export_onnx.compare("people", unsure, [boxes + 0.2, unsure[1]], loose, floor)
 
 
+def ball_and_player() -> list[Any]:
+    """A 38 x 32 px ball and a player on 1080p, plus a query that found nothing."""
+    boxes = np.array(
+        [[[0.5, 0.5, 0.02, 0.03], [0.3, 0.6, 0.08, 0.3], [0.8, 0.8, 0.05, 0.05]]], np.float32
+    )
+    logits = np.array([[[2.0, -9.0], [-9.0, 2.0], [-9.0, -9.0]]], np.float32)
+    keypoints = np.zeros((1, 3, 17, 8), np.float32)
+    keypoints[0, 1, :, :3] = 0.3, 0.7, 2.0  # the player's points, clearly visible
+    keypoints[0, 1, 0, 2] = -3.0  # but not the nose
+    return [boxes, logits, keypoints]
+
+
+def as_half(export_onnx: ModuleType, onnx_side: list[Any]) -> None:
+    export_onnx.compare(
+        "people",
+        ball_and_player(),
+        onnx_side,
+        tolerance=export_onnx.HALF_TOLERANCE,
+        floor=export_onnx.HALF_FLOOR,
+    )
+
+
+@pytest.mark.parametrize(
+    "output, where, value",
+    [
+        (0, (0, 0, 0), 0.545),  # ball moved 86 px
+        (0, (0, 0, slice(2, 4)), 0.0),  # ball box collapsed
+        (2, (0, 1, 15, 0), 0.3255),  # ankle moved 49 px
+        (1, (0, 2, 0), 4.6),  # a 0.99 detection torch does not have
+    ],
+    ids=["moved box", "collapsed box", "moved ankle", "extra detection"],
+)
+def test_half_precision_is_refused_when_clearly_wrong(
+    export_onnx: ModuleType, output: int, where: Any, value: float
+) -> None:
+    onnx_side = ball_and_player()
+    onnx_side[output][where] = value
+    with pytest.raises(SystemExit, match="people differs"):
+        as_half(export_onnx, onnx_side)
+
+
+def test_half_precision_noise_is_accepted_and_each_gap_is_printed(
+    export_onnx: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    onnx_side = ball_and_player()
+    onnx_side[0] += 0.002
+    onnx_side[1][0, 0, 0] = 1.75  # a score 0.03 lower
+    onnx_side[2][0, 1, 1:, :2] += 0.003
+    onnx_side[2][0, 1, 0, :2] = 0.9  # a point torch is not sure of may be anywhere
+    onnx_side[1][0, 2, 0] = -1.6  # 0.17: just over the floor is not a new detection
+    as_half(export_onnx, onnx_side)
+    out = capsys.readouterr().out
+    assert "box 0.002, keypoint 0.003, score 0.029" in out
+
+
 @pytest.mark.parametrize("half_passes", [True, False])
 def test_only_a_checked_half_precision_model_gets_the_apps_name(
     export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, half_passes: bool
 ) -> None:
     final = tmp_path / "people.onnx"
-    final.write_text("full precision, from an earlier run")
     full = tmp_path / "work" / "full.onnx"
     full.parent.mkdir()
     full.write_text("full")
@@ -342,6 +397,22 @@ def test_only_a_checked_half_precision_model_gets_the_apps_name(
             finish()
         assert not final.exists()
     assert checked == [("full", export_onnx.TOLERANCE), ("half", export_onnx.HALF_TOLERANCE)]
+
+
+def test_no_earlier_model_outlives_a_run_that_fails_early(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("people.onnx", "details.onnx", "pose.onnx"):
+        (tmp_path / name).write_text("full precision, from an earlier run")
+
+    def fail() -> None:
+        raise SystemExit("no checkpoint")
+
+    monkeypatch.setattr(export_onnx, "MODELS", tmp_path)
+    monkeypatch.setattr(export_onnx.fetch_models, "main", fail)
+    with pytest.raises(SystemExit, match="no checkpoint"):
+        export_onnx.main()
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("name", ["Ball", "referee", "player"])

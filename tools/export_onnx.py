@@ -31,9 +31,16 @@ PICTURE = ROOT / "mockups" / "layup.jpg"  # any basketball picture will do
 TOLERANCE = 1e-3  # of a score, or of a coordinate as a share of the picture
 # Half precision on the PC moved the top scores by up to about 0.03: that, with some margin.
 HALF_TOLERANCE = 0.05
+# Coordinates get their own limit, as a share of the picture: 0.005 is about 10 px across on 1080p.
+# A first guess: each check prints the gaps it found.
+COORD_LIMIT = 0.005
 # Half precision is only held to the queries the app reads (detect.py's lowest floor): among the
 # unsure ones, a different proposal can be picked.
 HALF_FLOOR = 0.15
+# An ONNX query this sure has to be in torch's output too. The margin keeps scores sitting at the
+# floor from failing it.
+NEW_SCORE = HALF_FLOOR + HALF_TOLERANCE
+SEEN = 0.5  # a keypoint torch is no surer of than this is not compared
 KEEP_FULL = ["GridSample", "TopK", "Resize"]  # operators left in full precision
 
 
@@ -54,30 +61,50 @@ def compare(
     tolerance: float = TOLERANCE,
     floor: float = 0.0,
 ) -> None:
-    """Stop unless the 20 surest torch queries (those scoring `floor` or more, and always the
-    surest) are all in the ONNX output: boxes, scores and, for the pose model, keypoints.
-    Matched by box, since near-equal queries may swap places."""
+    """Stop unless ONNX and torch found the same things, and print how far apart they are.
 
-    def decoded(outputs: list[Any]) -> list[Any]:
+    The 20 surest torch queries (those scoring `floor` or more, and always the surest) must all
+    be in the ONNX output, and so must every sure ONNX query be in torch's. Queries are paired by
+    box and score together, since near-equal ones may swap places. `tolerance` bounds scores and
+    keypoint visibility; boxes and keypoints are bounded by it and by COORD_LIMIT."""
+
+    def decoded(outputs: list[Any]) -> tuple[Any, Any, Any]:
         boxes, logits, *keypoints = (np.asarray(o, np.float64)[0] for o in outputs)
-        values = [boxes, 1 / (1 + np.exp(-logits))]
-        for points in keypoints:  # x, y and how visible; the other channels are not used
-            seen = 1 / (1 + np.exp(-points[..., 2:3]))
-            values.append(np.concatenate([points[..., :2], seen], -1))
-        return values
+        # x, y and how visible; the other channels are not used
+        points = keypoints[0][..., :3].copy() if keypoints else np.zeros((len(boxes), 0, 3))
+        points[..., 2] = 1 / (1 + np.exp(-points[..., 2]))
+        return boxes, 1 / (1 + np.exp(-logits)), points
 
     expected, got = decoded(torch_side), decoded(onnx_side)
-    gaps: list[Any] = []
+    coordinates = min(tolerance, COORD_LIMIT)
+    gaps: dict[str, list[Any]] = {"box": [0.0], "keypoint": [0.0], "score": [0.0]}
+
+    def pair(one: tuple[Any, Any, Any], query: Any, other: tuple[Any, Any, Any]) -> Any:
+        box, score = (np.abs(other[i] - one[i][query]).max(1) for i in (0, 1))
+        match = np.argmin(np.maximum(box / coordinates, score / tolerance))
+        gaps["box"].append(box[match])
+        gaps["score"].append(score[match])
+        return match
+
     best = expected[1].max(1)
     surest = np.argsort(-best)[:20]
     for query in [q for i, q in enumerate(surest) if i == 0 or best[q] >= floor]:
-        match = np.abs(got[0] - expected[0][query]).max(1).argmin()
-        gaps += (np.abs(g[match] - e[query]).max() for e, g in zip(expected, got, strict=True))
-    worst = float(np.max(gaps))  # unlike max(), passes a NaN on
-    finite = all(np.isfinite(g).all() for g in got)  # also the queries nothing was matched to
-    if not (finite and worst <= tolerance):
-        raise SystemExit(f"{name} differs from the torch model by {worst:.4f}")
-    print(f"{name}: matches torch within {worst:.2g}")
+        match = pair(expected, query, got)
+        seen = expected[2][query, :, 2] > SEEN
+        if seen.any():
+            gap = np.abs(got[2][match][seen] - expected[2][query][seen])
+            gaps["keypoint"].append(gap[:, :2].max())
+            gaps["score"].append(gap[:, 2].max())
+    for query in np.flatnonzero(got[1].max(1) >= NEW_SCORE):
+        pair(got, query, expected)
+
+    worst = {kind: float(np.max(found)) for kind, found in gaps.items()}  # np.max passes NaN on
+    apart = ", ".join(f"{kind} {gap:.2g}" for kind, gap in worst.items())
+    print(f"{name}: {apart} at most apart")
+    finite = all(np.isfinite(values).all() for values in got)  # also in queries nothing paired with
+    limits = {"box": coordinates, "keypoint": coordinates, "score": tolerance}
+    if not (finite and all(worst[kind] <= limits[kind] for kind in worst)):
+        raise SystemExit(f"{name} differs from the torch model: {apart}")
 
 
 def check(
@@ -115,8 +142,6 @@ def finish(
     import onnx
     from onnxruntime.transformers.float16 import convert_float_to_float16
 
-    # An earlier run's file must not outlive a failed one: it may be full precision.
-    (MODELS / name).unlink(missing_ok=True)
     check(full, name, torch_side, image, tolerance=TOLERANCE)
     half = full.with_name("half.onnx")
     model = convert_float_to_float16(
@@ -248,8 +273,15 @@ def export_rfdetr(model: Any, size: int, name: str, classes: dict[int, str]) -> 
         finish(Path(written), name, reference, image, classes)
 
 
-if __name__ == "__main__":
+def main() -> None:
+    # No earlier run's file may outlive a failed one: the app would load it, full precision or not.
+    for name in ("people.onnx", "details.onnx", "pose.onnx"):
+        (MODELS / name).unlink(missing_ok=True)
     fetch_models.main()  # checks every file against the lock before it is loaded
     export_people()
     export_details()
     export_pose()
+
+
+if __name__ == "__main__":
+    main()
