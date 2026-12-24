@@ -325,6 +325,14 @@ def test_without_a_roster_three_agreeing_reads_are_needed(): ...
 - [ ] **Step 4:** Implement. Matching cost is half box overlap and half court distance, where 6 ft apart costs the full half. The foot point is the lower ankle, or box bottom when ankles are missing, which adds 1 ft of error. A jump is both ankles rising together against the camera's motion; positions run straight from take-off to landing. Smoothing is a forward and backward Kalman filter limited to 28 ft/s. `join` uses a colour histogram of the upper body, number and side, with no distance limit except 28 ft/s. Anchor numbers count as reads too, and unsure ones as half. Number crops go to `read` 40 at a time, up to 10 sharp crops per track, tracks with a clear answer first.
 - [ ] **Step 5:** Run again. Expected: PASS. Commit `feat: tracking and identity`.
 
+**Amendment, 2026-12-24 (the owner: rely on Astra and the small models for everything). This wins over the text above.**
+- Astra's anchors decide who is who: which id a player has, the side, the jersey number, and player or referee. Do not port or write shirt-colour grouping, colour-histogram looks, a referee classifier, or a separate number-reading pass over crops. The local tracker only connects one anchor to the next.
+- `sides(anchors) -> dict[str, str]` and `numbers(anchors, sides, roster) -> dict[str, str | None]` are votes over the anchors' own reads per id. An unsure read counts half. The roster rule, the three-reads rule without a roster, and "same number on both teams stays two players" stay as tested.
+- `join(tracks, sides, numbers) -> dict[int, int]` handles a player who left the picture, using side, number and possible speed only. Two players who cannot be told apart stay separate and unnamed, never guessed.
+- Drop `looks`, `colors`, `votes`, `crops` and `read` from every signature. Rename `test_long_absence_joins_when_look_and_side_match` to `..._when_number_and_side_match`.
+- `test_track_works_with_no_anchors` stays for a stretch where Astra returned nothing: tracks come back with side and number unknown.
+- Kept because it is arithmetic, not judgement: court positions, matching cost, jumps, smoothing, the speed limit.
+
 ### Task 8: Ball path in 3D
 
 **Files:** Create `film/vision/ball.py`, `tests/test_ball.py`
@@ -364,6 +372,12 @@ def test_silent_video_still_works(silent): ...
 - [ ] **Step 3:** Run `uv run pytest tests/test_ball.py -v`. Expected: FAIL.
 - [ ] **Step 4:** Implement. `fly` solves start point and velocity with gravity 32.17 ft/s² scaled by `rate`, fitting pixels (2 px) and contacts (their own error). Held: 3.5 ft up at the holder. Dribble: touches the floor at each low point, moved to a thump within 0.1 s when there is one. `sounds` uses sudden rises in low-frequency energy for thumps and a steady 2 to 4.5 kHz tone for whistles. A flight with a loose end gets `z=None`.
 - [ ] **Step 5:** Run again. Expected: PASS. Commit `feat: ball path in 3D`.
+
+**Amendment, 2026-12-24 (the owner: rely on Astra and the small models for everything). This wins over the text above.**
+- Where Astra marked the ball in an anchor, that is where the ball is, and who holds it is who Astra says. The small ball model fills in the frames between. Do not port `printed_ball_pair`: a ball printed on a banner is ruled out because the path must pass through Astra's marks. `test_ball_printed_on_a_banner_is_ignored` stays, now with anchors given.
+- `ball_track`'s `rims` are the known court rims (5.25, 25, 10) and (78.75, 25, 10) placed by the camera, not detected boxes. The rim model found no rim in 60 real frames.
+- The ball is searched at most 30 times a second, and a frame that was not searched has no candidates entry. That is different from an empty one.
+- Kept because it is physics, not judgement: height from a flight tied at both ends, and sound times.
 
 ### Task 9: Events and possessions
 
