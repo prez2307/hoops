@@ -144,17 +144,19 @@ class Detector:
         found = self._boxes(self._details, frame)
         return [b for b in found if b.kind in ("number", "rim")]
 
-    def ball(self, frame: Image, near: Point | None) -> list[Box]:
-        """Ball candidates, best first, from an enlarged crop around `near` or from four crops."""
+    def ball(self, frame: Image, near: Point | None, everywhere: bool = False) -> list[Box]:
+        """Ball candidates, best first: from an enlarged crop around `near`, from four crops
+        covering the frame when there is no `near`, or from all five with `everywhere`."""
         height, width = frame.shape[:2]
-        if near is None:
+        crops = []
+        if near is None or everywhere:
             w, h = round(width * TILE), round(height * TILE)
             crops = [(x, y, w, h) for y in (0, height - h) for x in (0, width - w)]
-        else:
+        if near is not None:
             side = min(BALL_CROP, width, height)
             x = min(max(round(near[0]) - side // 2, 0), width - side)
             y = min(max(round(near[1]) - side // 2, 0), height - side)
-            crops = [(x, y, side, side)]
+            crops.append((x, y, side, side))
         found = [
             box
             for x, y, w, h in crops
@@ -194,9 +196,8 @@ def detect_chunk(detector: Detector, path: Path, start_s: float, end_s: float) -
             if tick > done[name]:
                 done[name] = tick
                 due.add(name)
-        if "details" in due:
-            near = None  # search everywhere now and then, so a false ball cannot hold the crop
-        ball = detector.ball(frame, near)
+        # Search everywhere now and then, so a false ball cannot hold the crop.
+        ball = detector.ball(frame, near, everywhere="details" in due)
         near = _centre(ball[0]) if ball and ball[0].conf >= FOLLOW_CONF else None
         yield Seen(
             t,

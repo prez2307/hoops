@@ -1,9 +1,10 @@
 """Turn the checkpoints into models/people.onnx, details.onnx and pose.onnx. Once, on the PC.
 
-    uv run --extra export --with transformers==5.19.0 python tools/export_onnx.py
+    uv run --extra export python tools/export_onnx.py
 
-transformers is there for the people model, which ClutchMetrics saved as a transformers folder.
-Each file gets a fixed batch of 1 and a `film.classes` entry (output column -> kind) that
+The people model is a transformers folder (as ClutchMetrics saved it), the other two are rfdetr
+checkpoints. Each export is run once on a picture beside the torch model and refused if the two
+disagree. Each file gets a fixed batch of 1 and a `film.classes` entry (output column -> kind) that
 film/vision/detect.py reads. All three take "input" and give "dets" (boxes) and "labels"
 (logits); the pose model also gives "keypoints".
 
@@ -14,17 +15,63 @@ weights_only=True unless trust_checkpoint is passed, which it is not (utilities/
 import json
 import tempfile
 from pathlib import Path
+from typing import Any
 
+import cv2
 import fetch_models
-import onnx
-from fetch_models import DETAILS, MODELS, PEOPLE, POSE
+import numpy as np
+import onnxruntime as ort
+from fetch_models import DETAILS, MODELS, PEOPLE, POSE, ROOT
 
 # The five-class checkpoint's order, from ClutchMetrics model/compare_models.py (MIT).
 FIVE_NAMES = ["ball", "number", "player", "referee", "rim"]
 OPSET = 17
+PICTURE = ROOT / "mockups" / "layup.jpg"  # any basketball picture will do
+TOLERANCE = 1e-3  # of a score, or of a coordinate as a share of the picture
+
+
+def blob(height: int, width: int) -> Any:
+    """The picture as the models take it (ImageNet normalisation, plain resize)."""
+    frame = cv2.imread(str(PICTURE))
+    if frame is None:
+        raise SystemExit(f"Could not read {PICTURE}")
+    mean = (123.675, 116.28, 103.53)
+    image = cv2.dnn.blobFromImage(frame, 1 / 255, (width, height), mean, swapRB=True)
+    return image / np.array((0.229, 0.224, 0.225), np.float32).reshape(1, 3, 1, 1)
+
+
+def compare(name: str, torch_side: list[Any], onnx_side: list[Any]) -> None:
+    """Stop unless the 20 surest torch queries are all in the ONNX output: boxes, scores and,
+    for the pose model, keypoints. Matched by box, since near-equal queries may swap places."""
+
+    def decoded(outputs: list[Any]) -> list[Any]:
+        boxes, logits, *keypoints = (np.asarray(o, np.float64)[0] for o in outputs)
+        values = [boxes, 1 / (1 + np.exp(-logits))]
+        for points in keypoints:  # x, y and how visible; the other channels are not used
+            seen = 1 / (1 + np.exp(-points[..., 2:3]))
+            values.append(np.concatenate([points[..., :2], seen], -1))
+        return values
+
+    expected, got = decoded(torch_side), decoded(onnx_side)
+    worst = 0.0
+    for query in np.argsort(-expected[1].max(1))[:20]:
+        match = np.abs(got[0] - expected[0][query]).max(1).argmin()
+        gaps = (np.abs(g[match] - e[query]).max() for e, g in zip(expected, got, strict=True))
+        worst = max(worst, *(float(gap) for gap in gaps))
+    if not worst <= TOLERANCE:  # also true of NaN
+        raise SystemExit(f"{name} differs from the torch model by {worst:.4f}")
+    print(f"{name}: matches torch within {worst:.2g}")
+
+
+def check(path: Path, torch_side: list[Any], image: Any) -> None:
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    names = ["dets", "labels", "keypoints"][: len(torch_side)]
+    compare(path.name, torch_side, session.run(names, {"input": image}))
 
 
 def label(path: Path, classes: dict[int, str]) -> None:
+    import onnx
+
     model = onnx.load(str(path))
     onnx.helper.set_model_props(model, {"film.classes": json.dumps(classes)})
     onnx.save(model, str(path))
@@ -32,12 +79,12 @@ def label(path: Path, classes: dict[int, str]) -> None:
     print(f"{path.name}: input {shape}, classes {classes}")
 
 
-def kind(name: str) -> str | None:
-    """ClutchMetrics' class names as ours, after normalize_class in compare_detectors.py (MIT)."""
-    name = name.lower()
-    if name in ("ball", "referee"):
-        return name
-    return "player" if name.startswith(("player", "team_")) else None
+def people_classes(id2label: dict[Any, str]) -> dict[int, str]:
+    classes = {int(i): name.lower() for i, name in id2label.items()}
+    unknown = sorted(set(classes.values()) - {"ball", "player", "referee"})
+    if unknown:
+        raise SystemExit(f"{PEOPLE} has classes {unknown}, expected ball, player and referee")
+    return classes
 
 
 def export_people() -> None:
@@ -48,26 +95,50 @@ def export_people() -> None:
     model = AutoModelForObjectDetection.from_pretrained(
         folder, local_files_only=True, use_safetensors=True, attn_implementation="eager"
     ).eval()
+    classes = people_classes(model.config.id2label)
     size = json.loads((folder / "preprocessor_config.json").read_text())["size"]
+    height, width = size["height"], size["width"]
 
     class Outputs(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = model
+
         def forward(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            out = model(pixel_values=image)
+            out = self.model(pixel_values=image)
             return out.pred_boxes, out.logits
+
+    image = blob(height, width)
+    with torch.no_grad():
+        reference = [o.numpy() for o in Outputs().eval()(torch.from_numpy(image))]
+
+    # The backbone was built at 384 px, so it resizes its position table to the input, with an
+    # antialiased bicubic that the TorchScript exporter has no operator for, and it does so on
+    # every traced call (modeling_rf_detr.py, interpolate_pos_encoding). The input size never
+    # changes, so resize once here, outside the trace, and hand the result back. rfdetr does
+    # the same before its own export. The reference above is from the unpatched model.
+    embeddings = model.model.backbone.backbone.embeddings
+    patch = embeddings.patch_size
+    tokens = torch.zeros(
+        1, height // patch * (width // patch) + 1, model.config.backbone_config.hidden_size
+    )
+    with torch.no_grad():
+        table = embeddings.interpolate_pos_encoding(tokens, height, width)
+    embeddings.interpolate_pos_encoding = lambda *_: table
 
     path = MODELS / "people.onnx"
     with torch.no_grad():
         torch.onnx.export(
             Outputs().eval(),
-            (torch.zeros(1, 3, size["height"], size["width"]),),
+            (torch.from_numpy(image),),
             str(path),
             input_names=["input"],
             output_names=["dets", "labels"],
             opset_version=OPSET,
             dynamo=False,  # as rfdetr does: the new exporter needs onnxscript
         )
-    classes = {int(i): kind(name) for i, name in model.config.id2label.items()}
-    label(path, {i: name for i, name in classes.items() if name})
+    check(path, reference, image)
+    label(path, classes)
 
 
 def export_details() -> None:
@@ -77,8 +148,7 @@ def export_details() -> None:
     names = model.model.class_names  # None when the checkpoint does not carry them
     if names and [n.lower() for n in names] != FIVE_NAMES:
         raise SystemExit(f"{DETAILS} has classes {names}, expected {FIVE_NAMES}")
-    path = export_rfdetr(model, 384, "details.onnx")
-    label(path, dict(enumerate(FIVE_NAMES)))
+    label(export_rfdetr(model, 384, "details.onnx"), dict(enumerate(FIVE_NAMES)))
 
 
 def export_pose() -> None:
@@ -94,17 +164,27 @@ def export_pose() -> None:
     label(export_rfdetr(model, 576, "pose.onnx"), {column: "person"})
 
 
-def export_rfdetr(model: object, size: int, name: str) -> Path:
+def export_rfdetr(model: Any, size: int, name: str) -> Path:
+    import torch
+
     # Inside models/, so the move below never crosses drives.
     with tempfile.TemporaryDirectory(dir=MODELS) as folder:
-        written = model.export(  # type: ignore[attr-defined]
+        written = model.export(
             format="onnx",
             output_dir=folder,
             shape=(size, size),
             batch_size=1,
             opset_version=OPSET,
         )
-        return Path(written).replace(MODELS / name)
+        path = Path(written).replace(MODELS / name)
+    # export() works on a copy, so this is still the model as loaded.
+    image = blob(size, size)
+    network = model.model.model.cpu().eval()
+    with torch.no_grad():
+        out = network(torch.from_numpy(image))
+    keys = ("pred_boxes", "pred_logits", "pred_keypoints")
+    check(path, [out[key].numpy() for key in keys if key in out], image)
+    return path
 
 
 if __name__ == "__main__":

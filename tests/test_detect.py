@@ -1,9 +1,11 @@
 """Detector mapping and model fetching, with a fake ONNX session: no weights needed."""
 
+import importlib
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import cv2
@@ -132,6 +134,26 @@ def test_same_ball_seen_in_two_crops_is_returned_once(fake: Fake) -> None:
     assert [centre(b) for b in found] == [pytest.approx((960, 540), abs=2)]
 
 
+def test_a_refresh_keeps_a_ball_only_the_followed_crop_can_see(fake: Fake) -> None:
+    def enlarged_only(blob: np.ndarray[Any, Any]) -> list[Found]:
+        found = white(blob)
+        return found if found and found[0][0][2] * blob.shape[2] > 25 else []  # 20 px in the frame
+
+    fake.see = enlarged_only
+    detector = Detector.from_sessions(fake)
+    frame = picture((960, 540))
+    assert detector.ball(frame, None) == []
+    found = detector.ball(frame, (950, 530), everywhere=True)
+    assert len(fake.blobs) == 4 + 5
+    assert [centre(b) for b in found] == [pytest.approx((960, 540), abs=1)]
+
+
+def test_a_ball_seen_by_the_tiles_and_the_followed_crop_is_returned_once(fake: Fake) -> None:
+    fake.see = white
+    found = Detector.from_sessions(fake).ball(picture((960, 540)), (960, 540), everywhere=True)
+    assert [centre(b) for b in found] == [pytest.approx((960, 540), abs=2)]
+
+
 def test_the_whole_frame_is_searched_without_a_place_to_start(fake: Fake) -> None:
     fake.see = white
     detector = Detector.from_sessions(fake)
@@ -177,12 +199,14 @@ def test_each_model_runs_at_its_rate_over_one_pass(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(detect, "frames", frames)
     fake = Fake()
     fake.returns(0.5, 0.5, 0.01, 0.01, "ball", 0.9)
-    crops: list[tuple[float, float] | None] = []
+    searches: list[tuple[bool, bool]] = []  # followed a ball, searched everywhere
 
     class Spy(Detector):
-        def ball(self, frame: Any, near: tuple[float, float] | None) -> list[Box]:
-            crops.append(near)
-            return super().ball(frame, near)
+        def ball(
+            self, frame: Any, near: tuple[float, float] | None, everywhere: bool = False
+        ) -> list[Box]:
+            searches.append((near is not None, everywhere))
+            return super().ball(frame, near, everywhere)
 
     pose = Pose(0)
     seen = list(detect_chunk(Spy.from_sessions(fake, pose=pose), Path("game.mp4"), 90.0, 92.0))
@@ -191,14 +215,66 @@ def test_each_model_runs_at_its_rate_over_one_pass(monkeypatch: pytest.MonkeyPat
     assert sum(s.people is not None for s in seen) == 30
     assert sum(s.details is not None for s in seen) == 4
     assert sum(s.ankles is not None for s in seen) == 10
-    # The crop follows the ball found before, and the whole frame is searched twice a second.
-    assert [i for i, near in enumerate(crops) if near is None] == [0, 15, 30, 45]
+    # The crop follows the ball found before, and twice a second the whole frame is searched too.
+    assert [i for i, (followed, _) in enumerate(searches) if not followed] == [0]
+    assert [i for i, (_, everywhere) in enumerate(searches) if everywhere] == [0, 15, 30, 45]
 
 
 def test_providers_prefer_directml_then_coreml(monkeypatch: pytest.MonkeyPatch) -> None:
     installed = ["CPUExecutionProvider", "AzureExecutionProvider", "DmlExecutionProvider"]
     monkeypatch.setattr(detect.ort, "get_available_providers", lambda: installed)
     assert detect.providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+
+def test_sessions_are_set_up_for_directml(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[Any] = []
+    monkeypatch.setattr(detect.ort, "InferenceSession", lambda *a, **k: made.append((a, k)))
+    detect._session(Path("people.onnx"))
+    (path, options), kwargs = made[0]
+    assert path == "people.onnx" and kwargs == {"providers": detect.providers()}
+    assert options.enable_mem_pattern is False
+    assert options.execution_mode == detect.ort.ExecutionMode.ORT_SEQUENTIAL
+
+
+@pytest.fixture
+def export_onnx(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "tools"))  # run as a script
+    return importlib.import_module("export_onnx")
+
+
+def test_export_is_refused_when_onnx_disagrees_with_torch(export_onnx: ModuleType) -> None:
+    boxes = np.array([[[0.2, 0.2, 0.1, 0.1], [0.7, 0.7, 0.1, 0.1]]], np.float32)
+    logits = np.array([[[2.0, -9.0], [-9.0, 1.0]]], np.float32)
+    keypoints = np.zeros((1, 2, 17, 8), np.float32)
+    torch_side = [boxes, logits, keypoints]
+
+    # Rounding noise, and near-equal queries picked in the other order, are not a difference.
+    swapped = [a[:, ::-1] + 1e-5 for a in torch_side]
+    export_onnx.compare("pose.onnx", torch_side, swapped)
+    for output, where in [(0, (0, 0, 0)), (1, (0, 1, 1)), (2, (0, 0, 15, 1))]:
+        other = [a.copy() for a in torch_side]
+        other[output][where] += 0.5
+        with pytest.raises(SystemExit, match="pose.onnx differs"):
+            export_onnx.compare("pose.onnx", torch_side, other)
+
+
+@pytest.mark.parametrize("name", ["Ball", "referee", "player"])
+def test_people_classes_are_the_three_expected(export_onnx: ModuleType, name: str) -> None:
+    assert export_onnx.people_classes({"0": name}) == {0: name.lower()}
+
+
+def test_an_unexpected_people_class_stops_the_export(export_onnx: ModuleType) -> None:
+    with pytest.raises(SystemExit, match="player-dribble"):
+        export_onnx.people_classes({0: "ball", 1: "player-dribble"})
+
+
+def test_the_lock_pins_what_hugging_face_publishes() -> None:
+    lock = json.loads((Path(__file__).parents[1] / "models.lock.json").read_text())
+    assert sorted(lock) == [
+        "rfdetr_5class/checkpoint_best_total.pth",
+        "rfdetr_basketball_v2/best/model.safetensors",
+    ]
+    assert all(re.fullmatch("[0-9a-f]{64}", sha) for sha in lock.values())
 
 
 def test_main_prints_counts_and_time(

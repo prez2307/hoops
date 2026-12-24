@@ -1,0 +1,4 @@
+{
+  "rfdetr_5class/checkpoint_best_total.pth": "71b95113e95bf35bdb8730ff51d8642d9840d9ced27afdc72685d26bdd1c9bbf",
+  "rfdetr_basketball_v2/best/model.safetensors": "97b040e0e1f2a4981db5b19bfaa3d30cf8a441b97131e947181543a3d7d53fe0"
+}
