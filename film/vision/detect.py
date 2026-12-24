@@ -73,6 +73,7 @@ def _session(path: Path) -> ort.InferenceSession:
     # DirectML requires both.
     options.enable_mem_pattern = False
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    options.log_severity_level = 3  # errors only: half precision warns hundreds of times
     return ort.InferenceSession(str(path), options, providers=providers())
 
 

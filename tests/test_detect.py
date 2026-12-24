@@ -2,7 +2,9 @@
 
 import importlib
 import json
+import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -311,6 +313,7 @@ def test_sessions_are_set_up_for_directml(monkeypatch: pytest.MonkeyPatch) -> No
     assert path == "people.onnx" and kwargs == {"providers": detect.providers()}
     assert options.enable_mem_pattern is False
     assert options.execution_mode == detect.ort.ExecutionMode.ORT_SEQUENTIAL
+    assert options.log_severity_level == 3  # errors only
 
 
 @pytest.fixture
@@ -348,7 +351,7 @@ def test_half_precision_may_differ_by_more_but_not_by_much(export_onnx: ModuleTy
     boxes = np.array([[[0.2, 0.2, 0.1, 0.1], [0.7, 0.7, 0.1, 0.1]]], np.float32)
     logits = np.array([[[2.0, -9.0], [-9.0, -3.0]]], np.float32)  # the second is below any floor
     torch_side = [boxes, logits]
-    loose, floor = export_onnx.HALF_TOLERANCE, export_onnx.HALF_FLOOR
+    loose, floor = export_onnx.APP_TOLERANCE, export_onnx.APP_FLOOR
 
     def moved(logit: float) -> list[Any]:
         other = [boxes, logits.copy()]
@@ -389,8 +392,8 @@ def as_half(export_onnx: ModuleType, onnx_side: list[Any]) -> None:
         "people",
         ball_and_player(),
         onnx_side,
-        tolerance=export_onnx.HALF_TOLERANCE,
-        floor=export_onnx.HALF_FLOOR,
+        tolerance=export_onnx.APP_TOLERANCE,
+        floor=export_onnx.APP_FLOOR,
     )
 
 
@@ -427,21 +430,203 @@ def test_half_precision_noise_is_accepted_and_each_gap_is_printed(
     assert "box 0.002, keypoint 0.003, score 0.029" in out
 
 
-@pytest.mark.parametrize("half_passes", [True, False])
-def test_only_a_checked_half_precision_model_gets_the_apps_name(
-    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, half_passes: bool
+def test_the_export_script_finds_the_app(tmp_path: Path) -> None:
+    # As it is run on the PC: only tools/ is on the path then.
+    script = Path(__file__).parents[1] / "tools" / "export_onnx.py"
+    code = f"import runpy; runpy.run_path({str(script)!r})"
+    path = {**os.environ, "PYTHONPATH": str(script.parent)}
+    subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=path, check=True)
+
+
+def test_the_saved_file_is_checked_on_the_apps_providers(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    final = tmp_path / "people.onnx"
+    made: list[tuple[Any, list[str]]] = []
+    onnx_side = ball_and_player()
+
+    def session(path: str, options: Any, providers: list[str]) -> SimpleNamespace:
+        made.append((options, providers))
+        return SimpleNamespace(run=lambda *_: onnx_side, get_providers=lambda: providers)
+
+    app = ["DmlExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setattr(detect, "providers", lambda: app)
+    monkeypatch.setattr(export_onnx.ort, "InferenceSession", session)
+
+    def check(in_app: bool) -> str:
+        torch_side = ball_and_player()
+        classes = {0: "ball", 1: "player"}
+        return str(export_onnx.check(Path("x"), "a.onnx", torch_side, None, classes, in_app=in_app))
+
+    assert check(False) == "box 0, keypoint 0, score 0 on CPU"
+    assert check(True) == "box 0, keypoint 0, score 0 on DirectML"
+    assert [providers for _, providers in made] == [["CPUExecutionProvider"], app]
+    assert all(options.log_severity_level == 3 for options, _ in made)
+
+    onnx_side[1][0, 0, 0] = 1.75  # a score 0.03 lower: fine for the app, not for the export
+    check(True)
+    with pytest.raises(SystemExit, match="a.onnx on CPU differs"):
+        check(False)
+    onnx_side[0][0, 0, 0] += 0.006  # past the limit for coordinates
+    with pytest.raises(SystemExit, match="a.onnx on DirectML differs"):
+        check(True)
+
+
+def two_people(right_ankle_seen: bool = True) -> list[Any]:
+    """Pose output, background column first: a clear person, an unsure one, and two empty queries."""
+    boxes = np.array(
+        [[[0.3, 0.6, 0.08, 0.3], [0.7, 0.6, 0.08, 0.3], [0.5, 0.2, 0.1, 0.1], [0.1, 0.1, 0.1, 0.1]]]
+    )
+    logits = np.array([[[-9.0, 2.0], [-9.0, -1.2], [-9.0, -9.0], [-9.0, -9.0]]])  # 0.88 and 0.23
+    keypoints = np.zeros((1, 4, 34, 8))
+    keypoints[:, :2, 17:, :3] = 0.5, 0.7, 2.0
+    keypoints[0, 0, 17 + detect.RIGHT_ANKLE, 2] = 2.0 if right_ankle_seen else -1.0
+    return [boxes, logits, keypoints]
+
+
+def crowd() -> list[Any]:
+    """24 clear people, each a little less sure than the one before."""
+    boxes = np.array([[[0.04 * (i + 1), 0.5, 0.03, 0.2] for i in range(24)]])
+    logits = np.array([[[-9.0, 3.0 - 0.1 * i] for i in range(24)]])
+    keypoints = np.zeros((1, 24, 34, 8))
+    keypoints[:, :, 17:, :3] = 0.5, 0.5, 2.0
+    return [boxes, logits, keypoints]
+
+
+def check_pose_in_app(
+    export_onnx: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    torch_side: list[Any],
+    onnx_side: list[Any],
+) -> None:
+    session = SimpleNamespace(
+        run=lambda *_: onnx_side, get_providers=lambda: ["DmlExecutionProvider"]
+    )
+    monkeypatch.setattr(detect, "_session", lambda path: session)
+    classes = {1: "person"}
+    export_onnx.check(Path("x"), "pose.onnx", torch_side, None, classes, in_app=True)
+
+
+def test_every_clear_person_is_compared(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    onnx_side = crowd()
+    check_pose_in_app(export_onnx, monkeypatch, crowd(), onnx_side)
+    onnx_side[2][0, 21, ANKLE, 0] += 0.4
+    with pytest.raises(SystemExit, match="keypoint 0.4"):
+        check_pose_in_app(export_onnx, monkeypatch, crowd(), onnx_side)
+
+
+def test_a_hidden_ankle_may_move_but_not_appear(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch_side = two_people(right_ankle_seen=False)  # 0.27 visible
+    onnx_side = two_people(right_ankle_seen=False)
+    ankle = onnx_side[2][0, 0, 17 + detect.RIGHT_ANKLE]
+    ankle[0] += 0.4
+    for still_hidden in (-1.0, 0.1):  # 0.1 is 0.52, inside the margin
+        ankle[2] = still_hidden
+        check_pose_in_app(export_onnx, monkeypatch, torch_side, onnx_side)
+    ankle[2] = 4.6  # 0.99
+    with pytest.raises(SystemExit, match="pose.onnx on DirectML differs"):
+        check_pose_in_app(export_onnx, monkeypatch, torch_side, onnx_side)
+
+
+ANKLE = 17 + detect.LEFT_ANKLE  # in the person column's half of the slots
+
+
+@pytest.mark.parametrize(
+    "changes, passes",
+    [
+        ([(2, (0, 0, 17 + 9, 0), 0.52)], True),
+        ([(2, (0, 0, 17 + 9, 2), 0.5)], True),
+        ([(2, (0, 1, ANKLE, 0), 0.6), (1, (0, 1, 1), -1.8)], True),
+        ([(1, (0, 0, 0), -1.0)], True),
+        ([(1, (0, 2, 1), -0.95)], True),  # 0.28, under the app's floor
+        ([(2, (0, 0, ANKLE, 0), 0.506)], False),
+        ([(2, (0, 0, 17 + detect.RIGHT_ANKLE, 1), 0.706)], False),
+        ([(2, (0, 0, ANKLE, 2), 1.0)], False),
+        ([(1, (0, 0, 1), -9.0)], False),
+        ([(1, (0, 2, 1), 0.0)], False),
+    ],
+    ids=[
+        "moved wrist",
+        "less visible wrist",
+        "unsure person",
+        "background score",
+        "extra unsure person",
+        "moved left ankle",
+        "moved right ankle",
+        "less visible ankle",
+        "missing person",
+        "extra person",
+    ],
+)
+def test_pose_is_held_to_what_the_app_reads(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch, changes: Any, passes: bool
+) -> None:
+    onnx_side = two_people()
+    for output, where, value in changes:
+        onnx_side[output][where] = value
+
+    def session(path: str, options: Any, providers: list[str]) -> SimpleNamespace:
+        return SimpleNamespace(run=lambda *_: onnx_side, get_providers=lambda: providers)
+
+    monkeypatch.setattr(export_onnx.ort, "InferenceSession", session)
+
+    def check(in_app: bool) -> None:
+        classes = {1: "person"}
+        export_onnx.check(Path("x"), "pose.onnx", two_people(), None, classes, in_app=in_app)
+
+    if passes:
+        check(in_app=True)
+    else:
+        with pytest.raises(SystemExit, match="pose.onnx on .* differs"):
+            check(in_app=True)
+    with pytest.raises(SystemExit, match="pose.onnx on CPU differs"):
+        check(in_app=False)  # the strict check still covers every output
+
+
+def test_the_export_ends_with_one_summary(
+    export_onnx: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(export_onnx, "MODELS", tmp_path)
+    monkeypatch.setattr(export_onnx.fetch_models, "main", lambda: None)
+    for name in ("people", "details", "pose"):
+
+        def export(name: str = name) -> str:
+            print("noise")
+            return f"{name}.onnx: gaps"
+
+        monkeypatch.setattr(export_onnx, f"export_{name}", export)
+    export_onnx.main()
+    summary = "people.onnx: gaps\ndetails.onnx: gaps\npose.onnx: gaps\n"
+    assert capsys.readouterr().out.endswith(summary)
+
+
+@pytest.mark.parametrize("app_passes", [True, False])
+@pytest.mark.parametrize("name", ["people.onnx", "details.onnx", "pose.onnx"])
+def test_only_a_file_checked_as_the_app_runs_it_gets_the_apps_name(
+    export_onnx: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    name: str,
+    app_passes: bool,
+) -> None:
+    final = tmp_path / name
     full = tmp_path / "work" / "full.onnx"
     full.parent.mkdir()
     full.write_text("full")
-    checked: list[tuple[str, float]] = []
+    checked: list[tuple[str, bool]] = []
 
-    def check(path: Path, name: str, *rest: Any, tolerance: float, **more: Any) -> None:
+    def check(path: Path, name: str, *rest: Any, in_app: bool) -> str:
         assert not final.exists()
-        checked.append((path.read_text(), tolerance))
-        if path.read_text() == "half" and not half_passes:
-            raise SystemExit("differs")
+        checked.append((path.read_text(), in_app))
+        if in_app and not app_passes:
+            raise SystemExit(f"{name} on DirectML differs")
+        return "gaps on DirectML" if in_app else "gaps on CPU"
 
     def convert(model: str, **options: Any) -> str:
         assert model == "full"
@@ -460,19 +645,25 @@ def test_only_a_checked_half_precision_model_gets_the_apps_name(
     monkeypatch.setitem(sys.modules, "onnxruntime.transformers.float16", float16)
     monkeypatch.setattr(export_onnx, "MODELS", tmp_path)
     monkeypatch.setattr(export_onnx, "check", check)
+    monkeypatch.setattr(detect, "providers", lambda: ["DmlExecutionProvider"])
     monkeypatch.setattr(export_onnx, "label", label)
 
-    def finish() -> None:
-        export_onnx.finish(full, "people.onnx", [], None, {0: "ball"})
+    def finish() -> str:
+        return str(export_onnx.finish(full, name, [], None, {0: "ball"}))
 
-    if half_passes:
-        finish()
-        assert final.read_text() == "half {0: 'ball'}"
+    precision = "full" if name == "pose.onnx" else "half"
+    if app_passes:
+        assert finish() == (
+            f"{name}: {precision} precision, gaps on DirectML (full precision: gaps on CPU)"
+        )
+        assert final.read_text() == f"{precision} {{0: 'ball'}}"
     else:
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit, match=f"{precision} precision on DirectML differs") as stop:
             finish()
+        # Only when the very same file passed on the CPU is the provider to blame.
+        assert ("DirectML is the cause" in str(stop.value)) == (name == "pose.onnx")
         assert not final.exists()
-    assert checked == [("full", export_onnx.TOLERANCE), ("half", export_onnx.HALF_TOLERANCE)]
+    assert checked == [("full", False), (precision, True)]
 
 
 def test_no_earlier_model_outlives_a_run_that_fails_early(
@@ -501,11 +692,14 @@ def test_an_unexpected_people_class_stops_the_export(export_onnx: ModuleType) ->
         export_onnx.people_classes({0: "ball", 1: "player-dribble"})
 
 
-def test_the_lock_pins_what_hugging_face_publishes() -> None:
+def test_the_lock_pins_every_file() -> None:
     lock = json.loads((Path(__file__).parents[1] / "models.lock.json").read_text())
     assert sorted(lock) == [
+        "rf-detr-keypoint-preview-xlarge.pth",
         "rfdetr_5class/checkpoint_best_total.pth",
+        "rfdetr_basketball_v2/best/config.json",
         "rfdetr_basketball_v2/best/model.safetensors",
+        "rfdetr_basketball_v2/best/preprocessor_config.json",
     ]
     assert all(re.fullmatch("[0-9a-f]{64}", sha) for sha in lock.values())
 
