@@ -1,0 +1,39 @@
+import { expect, test } from 'vitest'
+import type { PlayEvent, Replay } from './api'
+import { clock, nameOf, say, shirts } from './words'
+
+const player = (track: number, number: string | null, side: 'home' | 'away') => ({ track, number, side, path: [] })
+const players: Replay['players'] = [player(1, '23', 'home'), player(2, null, 'home'), player(3, '12', 'away'), player(4, '12', 'home')]
+const event = (more: Partial<PlayEvent>): PlayEvent => ({
+  id: 1, t: 0, type: 'shot', side: 'home', track: 1, result: 'make', value: 2,
+  x: null, y: null, to_track: null, confidence: 1, status: 'auto', ...more,
+})
+
+test('events read the way a coach says them', () => {
+  expect(say(event({}), players)).toBe('#23 makes a 2-pointer')
+  expect(say(event({ result: 'miss', value: 3 }), players)).toBe('#23 misses a 3-pointer')
+  expect(say(event({ type: 'pass', to_track: 2 }), players)).toBe('#23 passes to a light-shirt player')
+  expect(say(event({ type: 'rebound', track: 2 }), players)).toBe('A light-shirt player gets the rebound')
+  expect(say(event({ type: 'turnover', track: null, side: 'away' }), players)).toBe('A dark-shirt player turns it over')
+  expect(say(event({ type: 'whistle', track: null, side: null }), players)).toBe('Whistle')
+})
+
+test('what is not known is said, not guessed', () => {
+  expect(say(event({ track: null, result: null, value: null }), players)).toBe("A light-shirt player shoots. We can't tell if it went in")
+  expect(say(event({ value: null }), players)).toBe('#23 makes a shot')
+})
+
+test('the same number on both teams is told apart', () => {
+  expect(nameOf(players, 3, 'away')).toBe('Dark #12')
+  expect(nameOf(players, 4, 'home')).toBe('Light #12')
+})
+
+test('video time', () => {
+  expect([clock(0), clock(65.9), clock(3725)]).toEqual(['0:00', '1:05', '1:02:05'])
+})
+
+test('an unknown team is not called light shirts', () => {
+  expect(shirts(null)).toBe('team not known')
+  expect(nameOf(players, null, null)).toBe('a player')
+  expect(nameOf(players, null, 'other')).toBe('a player')
+})
