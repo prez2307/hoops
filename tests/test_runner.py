@@ -281,6 +281,35 @@ def test_an_event_relogged_across_the_edge_is_not_doubled(game: int, ctx: Contex
     assert events(ctx) == [(30.2, "light", 11, "fixed")]
 
 
+@pytest.mark.parametrize("fixed_t", [29.4, 30.5])
+@pytest.mark.parametrize("only", [None, 0, 1])
+def test_a_rerun_never_removes_a_different_event_nearby(
+    game: int, ctx: Context, fixed_t: float, only: int | None
+) -> None:
+    step = event_step(1, shot(29.4, 7), shot(30.5, 9), chunked=True)  # a miss and its putback
+    run_game(game, [step], ctx, noop)
+    fix(ctx, fixed_t, "track", 11)
+    expected = [
+        (t, "light", 11, "fixed") if t == fixed_t else (t, "light", track, "auto")
+        for t, track in ((29.4, 7), (30.5, 9))
+    ]
+    for _ in range(2):
+        if only is None:
+            with Session(ctx.db) as session, session.begin():
+                session.execute(delete(Run))
+            run_game(game, [step], ctx, noop)
+        else:
+            rerun_chunk(game, ctx, step, only)
+        assert events(ctx) == expected
+
+
+def test_a_missed_fixed_event_does_not_take_over_its_neighbour(game: int, ctx: Context) -> None:
+    run_game(game, [event_step(1, shot(29.4, 7), shot(30.5, 9), chunked=True)], ctx, noop)
+    fix(ctx, 30.5, "track", 11)
+    run_game(game, [event_step(2, shot(29.4, 7), chunked=True)], ctx, noop)  # putback not seen
+    assert events(ctx) == [(29.4, "light", 7, "auto"), (30.5, "light", 11, "fixed")]
+
+
 def test_only_event_fields_can_be_fixed(game: int, ctx: Context) -> None:
     run_game(game, [event_step(1, shot(10.0, 7))], ctx, noop)
     with pytest.raises(ValueError):

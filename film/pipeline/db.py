@@ -199,51 +199,71 @@ def save_events(
 ) -> None:
     """Replace the game's events with lo <= t < hi, then put the owner's fixes back on top."""
     mine = Event.game_id == game_id
-    session.execute(delete(Event).where(mine, (Event.t >= lo) & (Event.t < hi) | Event.restored))
+    window = (Event.t >= lo) & (Event.t < hi)
+    replaced = [
+        (kind, side, t)
+        for kind, side, t in session.execute(
+            select(Event.type, Event.side, Event.t).where(mine, window, Event.status != "fixed")
+        )
+    ]
+    session.execute(delete(Event).where(mine, window | Event.restored))
     new = [Event(**row, team_id=team_id, game_id=game_id) for row in rows if lo <= row["t"] < hi]
     session.add_all(new)
     session.flush()
-    _apply_fixes(session, game_id, team_id, {e.id for e in new})
+    _apply_fixes(session, game_id, team_id, new, replaced)
 
 
-def _apply_fixes(session: Session, game_id: int, team_id: int, new: set[int]) -> None:
-    events = {e.id: e for e in session.scalars(select(Event).where(Event.game_id == game_id))}
+def _apply_fixes(
+    session: Session,
+    game_id: int,
+    team_id: int,
+    new: list[Event],
+    replaced: list[tuple[str, str | None, float]],
+) -> None:
+    """Say which known event each new row is, and put the fixes on the ones that were fixed."""
+    status = {
+        row_id: state
+        for row_id, state in session.execute(
+            select(Event.id, Event.status).where(Event.game_id == game_id)
+        )
+    }
     by_event: dict[int, list[Fix]] = {}
     for fix in session.scalars(select(Fix).where(Fix.game_id == game_id).order_by(Fix.id)):
         by_event.setdefault(fix.event_id, []).append(fix)
-    # Fixes whose row was just replaced. The others are still in place.
-    lost = {
-        event_id: fixes
+    # Fixes whose row was just deleted. The others are still in place.
+    lost = {i: fixes for i, fixes in by_event.items() if status.get(i) != "fixed"}
+    # Everything already known, as the step logged it: the unfixed rows just replaced (rank 0),
+    # fixes that need a row (1) and fixed rows still in place (2). Ids and times change, so pair
+    # them with the new rows one to one, closest first. On a tie the lower rank wins, which keeps
+    # the row. A new row paired with a fixed row in place is a second copy and is dropped.
+    # What time cannot tell apart: if a rerun does not log a fixed event again but does log a
+    # different one of the same type and side within MATCH_S, with no old row of its own, the
+    # different one is taken for the fixed event.
+    known = [(key, 0, 0) for key in replaced] + [
+        ((fixes[0].type, fixes[0].side, fixes[0].t), 1 if event_id in lost else 2, event_id)
         for event_id, fixes in by_event.items()
-        if event_id not in events or events[event_id].status != "fixed"
-    }
-    # Ids may change and times drift, so match on what was logged, closest pairs first.
-    # A fixed row still in place (moved, or across a chunk edge) may have been logged again: only
-    # a row just inserted can be that copy, never a different event stored earlier.
+    ]
     pairs = sorted(
-        (abs(e.t - fixes[0].t), event_id, e.id)
-        for event_id, fixes in by_event.items()
-        for e in events.values()
-        if e.status != "fixed"
-        and (event_id in lost or e.id in new)
-        and (e.type, e.side) == (fixes[0].type, fixes[0].side)
-        and abs(e.t - fixes[0].t) <= MATCH_S
+        (abs(event.t - t), rank, k, n, event_id)
+        for k, ((kind, side, t), rank, event_id) in enumerate(known)
+        for n, event in enumerate(new)
+        if (event.type, event.side) == (kind, side) and abs(event.t - t) <= MATCH_S
     )
+    used: set[int] = set()
     taken: set[int] = set()
-    matched: set[int] = set()
-    for _, event_id, row_id in pairs:
-        if event_id in matched or row_id in taken:
+    for _, rank, k, n, event_id in pairs:
+        if k in used or n in taken:
             continue
-        matched.add(event_id)
-        taken.add(row_id)
-        event = events[row_id]
-        if event_id not in lost:
-            session.delete(event)  # a second copy of an event that is already there
-            continue
-        for fix in lost.pop(event_id):
-            setattr(event, fix.field, fix.new_value)
-            fix.event_id = row_id
-        event.status = "fixed"
+        used.add(k)
+        taken.add(n)
+        event = new[n]
+        if rank == 1:
+            for fix in lost.pop(event_id):
+                setattr(event, fix.field, fix.new_value)
+                fix.event_id = event.id
+            event.status = "fixed"
+        elif rank == 2:
+            session.delete(event)
     # Not found again: the fix still wins, so keep the event as the owner left it.
     for fixes in lost.values():
         event = Event(
