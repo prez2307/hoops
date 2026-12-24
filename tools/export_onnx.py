@@ -4,8 +4,8 @@
 
 The people model is a transformers folder (as ClutchMetrics saved it), the other two are rfdetr
 checkpoints. Each export is run once on a picture beside the torch model. People and details are
-then turned into half precision (about a third faster on the PC's graphics) and run again. An
-export is refused if any run disagrees with torch. Each file gets a fixed batch of 1 and a
+then turned into half precision (about a third faster on the PC's graphics). The file to be saved
+is run again as the app runs it. An export is refused if any run disagrees with torch. Each file gets a fixed batch of 1 and a
 `film.classes` entry (output column -> kind) that film/vision/detect.py reads. All three take
 "input" and give "dets" (boxes) and "labels" (logits); the pose model also gives "keypoints".
 
@@ -14,6 +14,7 @@ weights_only=True unless trust_checkpoint is passed, which it is not (utilities/
 """
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -24,24 +25,29 @@ import numpy as np
 import onnxruntime as ort
 from fetch_models import DETAILS, MODELS, PEOPLE, POSE, ROOT
 
+sys.path.append(str(ROOT))  # run as a script, only tools/ is on the path
+
+from film.vision import detect
+
 # The five-class checkpoint's order, from ClutchMetrics model/compare_models.py (MIT).
 FIVE_NAMES = ["ball", "number", "player", "referee", "rim"]
 OPSET = 17
 PICTURE = ROOT / "mockups" / "layup.jpg"  # any basketball picture will do
 TOLERANCE = 1e-3  # of a score, or of a coordinate as a share of the picture
-# Half precision on the PC moved the top scores by up to about 0.03: that, with some margin.
-HALF_TOLERANCE = 0.05
+# For the saved file as the app runs it. Half precision on the PC moved the top scores by up to
+# about 0.03: that, with some margin.
+APP_TOLERANCE = 0.05
 # Coordinates get their own limit, as a share of the picture: 0.005 is about 10 px across on 1080p.
 # A first guess: each check prints the gaps it found.
 COORD_LIMIT = 0.005
-# Half precision is only held to the queries the app reads (detect.py's lowest floor): among the
-# unsure ones, a different proposal can be picked.
-HALF_FLOOR = 0.15
+# That run is only held to the queries the app reads (detect.py's lowest floor): among the unsure
+# ones, a different proposal can be picked.
+APP_FLOOR = 0.15
 # An ONNX query this sure has to be in torch's output too. The margin keeps scores sitting at the
 # floor from failing it.
-NEW_SCORE = HALF_FLOOR + HALF_TOLERANCE
+NEW_SCORE = APP_FLOOR + APP_TOLERANCE
 SEEN = 0.5  # a keypoint torch is no surer of than this is not compared
-# In half precision on the PC its keypoints moved by 0.049 of the picture and its scores by 0.19.
+# In half precision, on DirectML, its keypoints moved by 0.049 of the picture and its scores by 0.19.
 FULL_PRECISION = "pose.onnx"
 KEEP_FULL = ["GridSample", "TopK", "Resize"]  # operators left in full precision
 
@@ -110,25 +116,24 @@ def compare(
     return apart
 
 
-def check(
-    path: Path,
-    name: str,
-    torch_side: list[Any],
-    image: Any,
-    providers: tuple[str, ...] = ("CPUExecutionProvider",),
-    tolerance: float = TOLERANCE,
-    floor: float = 0.0,
-) -> str:
-    options = ort.SessionOptions()  # as detect.py sets them, for DirectML
-    options.enable_mem_pattern = False
-    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    options.log_severity_level = 3  # errors only, or warnings bury the results
-    installed = ort.get_available_providers()
-    session = ort.InferenceSession(
-        str(path), options, providers=[p for p in providers if p in installed]
-    )
+def called(provider: str) -> str:
+    return provider.removesuffix("ExecutionProvider").replace("Dml", "DirectML")
+
+
+def check(path: Path, name: str, torch_side: list[Any], image: Any, *, in_app: bool) -> str:
+    """Compare a file with torch: strictly on the CPU, or with the app's own session and limits."""
+    if in_app:
+        session = detect._session(path)
+        limits = {"tolerance": APP_TOLERANCE, "floor": APP_FLOOR}
+    else:
+        options = ort.SessionOptions()
+        options.log_severity_level = 3  # errors only, or warnings bury the results
+        session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+        limits = {}
+    provider = called(session.get_providers()[0])  # the one in use, not the one asked for
     names = ["dets", "labels", "keypoints"][: len(torch_side)]
-    return compare(name, torch_side, session.run(names, {"input": image}), tolerance, floor)
+    found = session.run(names, {"input": image})
+    return f"{compare(f'{name} on {provider}', torch_side, found, **limits)} on {provider}"
 
 
 def label(path: Path, classes: dict[int, str]) -> None:
@@ -142,38 +147,35 @@ def label(path: Path, classes: dict[int, str]) -> None:
 def finish(
     full: Path, name: str, torch_side: list[Any], image: Any, classes: dict[int, str]
 ) -> str:
-    """Check the full-precision export, halve it (not pose) and check that, and only then put it
-    in models/. Returns its line of the summary."""
-    gaps = check(full, name, torch_side, image, tolerance=TOLERANCE)
-    checked, precision = full, "full"
-    if name != FULL_PRECISION:
-        checked, precision = full.with_name("half.onnx"), "half"
-        gaps = check_half(full, checked, name, torch_side, image)
-    label(checked, classes)
-    checked.replace(MODELS / name)
+    """Check the full-precision export, halve it (not pose), check the result as the app runs it,
+    and only then put it in models/. Returns its line of the summary."""
+    exported = check(full, name, torch_side, image, in_app=False)
+    saved, precision = (full, "full") if name == FULL_PRECISION else (halve(full), "half")
+    try:
+        gaps = check(saved, f"{name} in {precision} precision", torch_side, image, in_app=True)
+    except SystemExit as stop:
+        if saved != full:
+            raise
+        cause = called(detect.providers()[0])
+        raise SystemExit(
+            f"{stop}\nThe same file passed on the CPU, so {cause} is the cause"
+        ) from None
+    label(saved, classes)
+    saved.replace(MODELS / name)
     print(f"wrote {name}, classes {classes}")
-    return f"{name}: {precision} precision, {gaps}"
+    return f"{name}: {precision} precision, {gaps} (full precision: {exported})"
 
 
-def check_half(full: Path, half: Path, name: str, torch_side: list[Any], image: Any) -> str:
-    """Write `full` in half precision to `half` and check it."""
+def halve(full: Path) -> Path:
     import onnx
     from onnxruntime.transformers.float16 import convert_float_to_float16
 
+    half = full.with_name("half.onnx")
     model = convert_float_to_float16(
         onnx.load(str(full)), keep_io_types=True, op_block_list=KEEP_FULL
     )
     onnx.save(model, str(half))
-    # Where the app runs it: DirectML is where half precision is known to work.
-    return check(
-        half,
-        f"{name} in half precision",
-        torch_side,
-        image,
-        providers=("DmlExecutionProvider", "CPUExecutionProvider"),
-        tolerance=HALF_TOLERANCE,
-        floor=HALF_FLOOR,
-    )
+    return half
 
 
 def people_classes(id2label: dict[Any, str]) -> dict[int, str]:

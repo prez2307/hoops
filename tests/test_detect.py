@@ -2,7 +2,9 @@
 
 import importlib
 import json
+import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -349,7 +351,7 @@ def test_half_precision_may_differ_by_more_but_not_by_much(export_onnx: ModuleTy
     boxes = np.array([[[0.2, 0.2, 0.1, 0.1], [0.7, 0.7, 0.1, 0.1]]], np.float32)
     logits = np.array([[[2.0, -9.0], [-9.0, -3.0]]], np.float32)  # the second is below any floor
     torch_side = [boxes, logits]
-    loose, floor = export_onnx.HALF_TOLERANCE, export_onnx.HALF_FLOOR
+    loose, floor = export_onnx.APP_TOLERANCE, export_onnx.APP_FLOOR
 
     def moved(logit: float) -> list[Any]:
         other = [boxes, logits.copy()]
@@ -390,8 +392,8 @@ def as_half(export_onnx: ModuleType, onnx_side: list[Any]) -> None:
         "people",
         ball_and_player(),
         onnx_side,
-        tolerance=export_onnx.HALF_TOLERANCE,
-        floor=export_onnx.HALF_FLOOR,
+        tolerance=export_onnx.APP_TOLERANCE,
+        floor=export_onnx.APP_FLOOR,
     )
 
 
@@ -428,19 +430,44 @@ def test_half_precision_noise_is_accepted_and_each_gap_is_printed(
     assert "box 0.002, keypoint 0.003, score 0.029" in out
 
 
-def test_export_checks_log_errors_only_and_return_the_gaps(
+def test_the_export_script_finds_the_app(tmp_path: Path) -> None:
+    # As it is run on the PC: only tools/ is on the path then.
+    script = Path(__file__).parents[1] / "tools" / "export_onnx.py"
+    code = f"import runpy; runpy.run_path({str(script)!r})"
+    path = {**os.environ, "PYTHONPATH": str(script.parent)}
+    subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=path, check=True)
+
+
+def test_the_saved_file_is_checked_on_the_apps_providers(
     export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made: list[Any] = []
+    made: list[tuple[Any, list[str]]] = []
+    onnx_side = ball_and_player()
 
     def session(path: str, options: Any, providers: list[str]) -> SimpleNamespace:
-        made.append(options)
-        return SimpleNamespace(run=lambda *_: ball_and_player())
+        made.append((options, providers))
+        return SimpleNamespace(run=lambda *_: onnx_side, get_providers=lambda: providers)
 
+    app = ["DmlExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setattr(detect, "providers", lambda: app)
     monkeypatch.setattr(export_onnx.ort, "InferenceSession", session)
-    gaps = export_onnx.check(Path("pose.onnx"), "pose.onnx", ball_and_player(), None)
-    assert gaps == "box 0, keypoint 0, score 0"
-    assert made[0].log_severity_level == 3
+
+    def check(in_app: bool) -> str:
+        torch_side = ball_and_player()
+        return str(export_onnx.check(Path("x"), "pose.onnx", torch_side, None, in_app=in_app))
+
+    assert check(False) == "box 0, keypoint 0, score 0 on CPU"
+    assert check(True) == "box 0, keypoint 0, score 0 on DirectML"
+    assert [providers for _, providers in made] == [["CPUExecutionProvider"], app]
+    assert all(options.log_severity_level == 3 for options, _ in made)
+
+    onnx_side[1][0, 0, 0] = 1.75  # a score 0.03 lower: fine for the app, not for the export
+    check(True)
+    with pytest.raises(SystemExit, match="pose.onnx on CPU differs"):
+        check(False)
+    onnx_side[0][0, 0, 0] += 0.006  # past the limit for coordinates
+    with pytest.raises(SystemExit, match="pose.onnx on DirectML differs"):
+        check(True)
 
 
 def test_the_export_ends_with_one_summary(
@@ -463,29 +490,27 @@ def test_the_export_ends_with_one_summary(
     assert capsys.readouterr().out.endswith(summary)
 
 
-@pytest.mark.parametrize(
-    "name, half_passes",
-    [("people.onnx", True), ("people.onnx", False), ("details.onnx", False), ("pose.onnx", False)],
-)
-def test_only_a_checked_model_gets_the_apps_name_and_pose_stays_full(
+@pytest.mark.parametrize("app_passes", [True, False])
+@pytest.mark.parametrize("name", ["people.onnx", "details.onnx", "pose.onnx"])
+def test_only_a_file_checked_as_the_app_runs_it_gets_the_apps_name(
     export_onnx: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     name: str,
-    half_passes: bool,
+    app_passes: bool,
 ) -> None:
     final = tmp_path / name
     full = tmp_path / "work" / "full.onnx"
     full.parent.mkdir()
     full.write_text("full")
-    checked: list[tuple[str, float]] = []
+    checked: list[tuple[str, bool]] = []
 
-    def check(path: Path, name: str, *rest: Any, tolerance: float, **more: Any) -> str:
+    def check(path: Path, name: str, *rest: Any, in_app: bool) -> str:
         assert not final.exists()
-        checked.append((path.read_text(), tolerance))
-        if path.read_text() == "half" and not half_passes:
-            raise SystemExit("differs")
-        return f"gaps of {path.read_text()}"
+        checked.append((path.read_text(), in_app))
+        if in_app and not app_passes:
+            raise SystemExit(f"{name} on DirectML differs")
+        return "gaps on DirectML" if in_app else "gaps on CPU"
 
     def convert(model: str, **options: Any) -> str:
         assert model == "full"
@@ -504,25 +529,25 @@ def test_only_a_checked_model_gets_the_apps_name_and_pose_stays_full(
     monkeypatch.setitem(sys.modules, "onnxruntime.transformers.float16", float16)
     monkeypatch.setattr(export_onnx, "MODELS", tmp_path)
     monkeypatch.setattr(export_onnx, "check", check)
+    monkeypatch.setattr(detect, "providers", lambda: ["DmlExecutionProvider"])
     monkeypatch.setattr(export_onnx, "label", label)
 
     def finish() -> str:
         return str(export_onnx.finish(full, name, [], None, {0: "ball"}))
 
-    both = [("full", export_onnx.TOLERANCE), ("half", export_onnx.HALF_TOLERANCE)]
-    if name == "pose.onnx":
-        assert finish() == "pose.onnx: full precision, gaps of full"
-        assert final.read_text() == "full {0: 'ball'}"
-        assert checked == both[:1]
-    elif half_passes:
-        assert finish() == f"{name}: half precision, gaps of half"
-        assert final.read_text() == "half {0: 'ball'}"
-        assert checked == both
+    precision = "full" if name == "pose.onnx" else "half"
+    if app_passes:
+        assert finish() == (
+            f"{name}: {precision} precision, gaps on DirectML (full precision: gaps on CPU)"
+        )
+        assert final.read_text() == f"{precision} {{0: 'ball'}}"
     else:
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit, match=f"{precision} precision on DirectML differs") as stop:
             finish()
+        # Only when the very same file passed on the CPU is the provider to blame.
+        assert ("DirectML is the cause" in str(stop.value)) == (name == "pose.onnx")
         assert not final.exists()
-        assert checked == both
+    assert checked == [("full", False), (precision, True)]
 
 
 def test_no_earlier_model_outlives_a_run_that_fails_early(
