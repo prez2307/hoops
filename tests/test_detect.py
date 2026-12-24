@@ -221,6 +221,50 @@ def test_each_model_runs_at_its_rate_over_one_pass(monkeypatch: pytest.MonkeyPat
     assert [i for i, (_, everywhere) in enumerate(searches) if everywhere] == [0, 15, 30, 45]
 
 
+def clip(monkeypatch: pytest.MonkeyPatch, times: list[float]) -> list[detect.Seen]:
+    """detect_chunk over frames at `times`, each with a ball."""
+    frame = picture()
+    monkeypatch.setattr(detect, "frames", lambda *_: ((t, frame) for t in times))
+    fake = Fake()
+    fake.returns(0.5, 0.5, 0.01, 0.01, "ball", 0.9)
+    detector = Detector.from_sessions(fake, pose=Pose(0))
+    return list(detect_chunk(detector, Path("game.mp4"), 0.0, 10.0))
+
+
+def test_the_ball_is_searched_30_times_a_second_of_a_60_fps_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = clip(monkeypatch, [i / 60 for i in range(60)])
+    assert sum(s.ball is not None for s in seen) == 30
+    assert sum(s.people is not None for s in seen) == 15
+    assert len(seen) == 30  # the frames no model ran on are left out
+
+
+def test_every_frame_of_a_30_fps_phone_video_is_searched(monkeypatch: pytest.MonkeyPatch) -> None:
+    times = [i / 30 + (0.004 if i % 2 else -0.004) * (i > 0) for i in range(60)]
+    seen = clip(monkeypatch, times)
+    assert [s.t for s in seen if s.ball is not None] == times
+
+
+def test_a_frame_without_a_ball_search_says_so_and_keeps_the_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    searches: list[tuple[bool, bool]] = []
+    search = Detector.ball
+
+    def spy(self: Detector, frame: Any, near: Any, everywhere: bool = False) -> list[Box]:
+        searches.append((near is not None, everywhere))
+        return search(self, frame, near, everywhere)
+
+    monkeypatch.setattr(Detector, "ball", spy)
+    # 0.0667 is due for people but shares 0.06's ball tick; so does the pair around 0.5 for details.
+    seen = clip(monkeypatch, [0.0, 0.06, 0.0667, 0.1, 0.493, 0.497, 0.54])
+    assert [s.ball is None for s in seen] == [False, False, True, False, False, True, False]
+    assert seen[2].people is not None and seen[5].details is not None
+    # The place found before is kept, and a refresh that fell between searches is not lost.
+    assert searches == [(False, True), (True, False), (True, False), (True, False), (True, True)]
+
+
 def test_providers_prefer_directml_then_coreml(monkeypatch: pytest.MonkeyPatch) -> None:
     installed = ["CPUExecutionProvider", "AzureExecutionProvider", "DmlExecutionProvider"]
     monkeypatch.setattr(detect.ort, "get_available_providers", lambda: installed)

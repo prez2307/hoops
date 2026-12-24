@@ -40,8 +40,8 @@ BALL_CROP = 320  # source pixels, so the model sees the ball at about twice the 
 TILE = 0.55  # share of each side one of the four search crops covers, so that they overlap
 FOLLOW_CONF = 0.3  # a weaker find does not say where to look next
 
-# How often each model runs, per second of video. The ball model runs on every frame.
-RATES = {"people": 15, "details": 2, "ankles": 5}
+# How often each model runs at most, per second of video.
+RATES = {"ball": 30, "people": 15, "details": 2, "ankles": 5}
 
 Point = tuple[float, float]
 Ankles = tuple[Point, Point, float]  # left, right, how sure the model is of the less sure one
@@ -49,10 +49,11 @@ Ankles = tuple[Point, Point, float]  # left, right, how sure the model is of the
 
 @dataclass(frozen=True)
 class Seen:
-    """What was found in one frame. None: that model did not run on it."""
+    """What was found in one frame. None: that model did not run on it, which for the ball
+    means "not searched"; [] means searched and nothing found."""
 
     t: float
-    ball: list[Box]
+    ball: list[Box] | None
     people: list[Box] | None
     details: list[Box] | None
     ankles: list[Ankles] | None
@@ -186,19 +187,32 @@ class Detector:
 
 
 def detect_chunk(detector: Detector, path: Path, start_s: float, end_s: float) -> Iterator[Seen]:
-    """Every frame of start_s <= time < end_s, decoded once, each model at its own rate."""
+    """The frames of start_s <= time < end_s that any model ran on, decoded once, each model at
+    its own rate."""
     done = dict.fromkeys(RATES, -1)
     near: Point | None = None
+    refresh = False
     for t, frame in frames(path, start_s, end_s):
         due = set()
         for name, rate in RATES.items():
-            tick = int((t - start_s) * rate + 0.01)  # 0.01: timestamps are not exact fractions
+            # How early, in ticks, a frame may be and still take the next one: timestamps are
+            # not exact fractions. The ball gets more, so a 30 fps phone video with uneven
+            # times is still searched on every frame.
+            slack = 0.25 if name == "ball" else 0.01
+            tick = int((t - start_s) * rate + slack)
             if tick > done[name]:
                 done[name] = tick
                 due.add(name)
-        # Search everywhere now and then, so a false ball cannot hold the crop.
-        ball = detector.ball(frame, near, everywhere="details" in due)
-        near = _centre(ball[0]) if ball and ball[0].conf >= FOLLOW_CONF else None
+        if not due:
+            continue
+        # Search everywhere now and then, so a false ball cannot hold the crop. The ball may
+        # not be due on that very frame, so the request waits for the next search.
+        refresh = refresh or "details" in due
+        ball = None
+        if "ball" in due:
+            ball = detector.ball(frame, near, everywhere=refresh)
+            near = _centre(ball[0]) if ball and ball[0].conf >= FOLLOW_CONF else None
+            refresh = False
         yield Seen(
             t,
             ball,
