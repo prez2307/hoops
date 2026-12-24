@@ -471,7 +471,7 @@ def test_the_saved_file_is_checked_on_the_apps_providers(
         check(True)
 
 
-def two_people() -> list[Any]:
+def two_people(right_ankle_seen: bool = True) -> list[Any]:
     """Pose output, background column first: a clear person, an unsure one, and two empty queries."""
     boxes = np.array(
         [[[0.3, 0.6, 0.08, 0.3], [0.7, 0.6, 0.08, 0.3], [0.5, 0.2, 0.1, 0.1], [0.1, 0.1, 0.1, 0.1]]]
@@ -479,7 +479,56 @@ def two_people() -> list[Any]:
     logits = np.array([[[-9.0, 2.0], [-9.0, -1.2], [-9.0, -9.0], [-9.0, -9.0]]])  # 0.88 and 0.23
     keypoints = np.zeros((1, 4, 34, 8))
     keypoints[:, :2, 17:, :3] = 0.5, 0.7, 2.0
+    keypoints[0, 0, 17 + detect.RIGHT_ANKLE, 2] = 2.0 if right_ankle_seen else -1.0
     return [boxes, logits, keypoints]
+
+
+def crowd() -> list[Any]:
+    """24 clear people, each a little less sure than the one before."""
+    boxes = np.array([[[0.04 * (i + 1), 0.5, 0.03, 0.2] for i in range(24)]])
+    logits = np.array([[[-9.0, 3.0 - 0.1 * i] for i in range(24)]])
+    keypoints = np.zeros((1, 24, 34, 8))
+    keypoints[:, :, 17:, :3] = 0.5, 0.5, 2.0
+    return [boxes, logits, keypoints]
+
+
+def check_pose_in_app(
+    export_onnx: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    torch_side: list[Any],
+    onnx_side: list[Any],
+) -> None:
+    session = SimpleNamespace(
+        run=lambda *_: onnx_side, get_providers=lambda: ["DmlExecutionProvider"]
+    )
+    monkeypatch.setattr(detect, "_session", lambda path: session)
+    classes = {1: "person"}
+    export_onnx.check(Path("x"), "pose.onnx", torch_side, None, classes, in_app=True)
+
+
+def test_every_clear_person_is_compared(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    onnx_side = crowd()
+    check_pose_in_app(export_onnx, monkeypatch, crowd(), onnx_side)
+    onnx_side[2][0, 21, ANKLE, 0] += 0.4
+    with pytest.raises(SystemExit, match="keypoint 0.4"):
+        check_pose_in_app(export_onnx, monkeypatch, crowd(), onnx_side)
+
+
+def test_a_hidden_ankle_may_move_but_not_appear(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch_side = two_people(right_ankle_seen=False)  # 0.27 visible
+    onnx_side = two_people(right_ankle_seen=False)
+    ankle = onnx_side[2][0, 0, 17 + detect.RIGHT_ANKLE]
+    ankle[0] += 0.4
+    for still_hidden in (-1.0, 0.1):  # 0.1 is 0.52, inside the margin
+        ankle[2] = still_hidden
+        check_pose_in_app(export_onnx, monkeypatch, torch_side, onnx_side)
+    ankle[2] = 4.6  # 0.99
+    with pytest.raises(SystemExit, match="pose.onnx on DirectML differs"):
+        check_pose_in_app(export_onnx, monkeypatch, torch_side, onnx_side)
 
 
 ANKLE = 17 + detect.LEFT_ANKLE  # in the person column's half of the slots

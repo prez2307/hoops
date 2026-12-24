@@ -65,13 +65,17 @@ def compare(
     onnx_side: list[Any],
     tolerance: float = TOLERANCE,
     floor: float = 0.0,
+    ankles: bool = False,
 ) -> str:
     """Stop unless ONNX and torch found the same things; print and return how far apart they are.
 
     The 20 surest torch queries (those scoring `floor` or more, and always the surest) must all
     be in the ONNX output, and so must every sure ONNX query be in torch's. Queries are paired by
     box and score together, since near-equal ones may swap places. `tolerance` bounds scores and
-    keypoint visibility; boxes and keypoints are bounded by it and by COORD_LIMIT."""
+    keypoint visibility; boxes and keypoints are bounded by it and by COORD_LIMIT.
+
+    With `ankles`, for the app's use of the pose model, every torch query from `floor` up is
+    compared, not only 20, and a point torch does not see may not be clearly visible in ONNX."""
 
     def decoded(outputs: list[Any]) -> tuple[Any, Any, Any]:
         boxes, logits, *keypoints = (np.asarray(o, np.float64)[0] for o in outputs)
@@ -92,10 +96,12 @@ def compare(
         return match
 
     best = expected[1].max(1)
-    surest = np.argsort(-best)[:20]
+    surest = np.argsort(-best)[: None if ankles else 20]
     for query in [q for i, q in enumerate(surest) if i == 0 or best[q] >= floor]:
         match = pair(expected, query, got)
         seen = expected[2][query, :, 2] > SEEN
+        if ankles:  # one that appears is compared too, and its visibility gap is over the limit
+            seen |= got[2][match][:, 2] > SEEN + APP_TOLERANCE
         if seen.any():
             gap = np.abs(got[2][match][seen] - expected[2][query][seen])
             gaps["keypoint"].append(gap[:, :2].max())
@@ -150,7 +156,7 @@ def check(
     if in_app and "person" in classes.values():
         person = next(column for column, kind in classes.items() if kind == "person")
         torch_side, found = ankles_only(torch_side, person), ankles_only(found, person)
-        limits["floor"] = detect.POSE_FLOOR
+        limits |= {"floor": detect.POSE_FLOOR, "ankles": True}
     return f"{compare(f'{name} on {provider}', torch_side, found, **limits)} on {provider}"
 
 
