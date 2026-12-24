@@ -454,7 +454,8 @@ def test_the_saved_file_is_checked_on_the_apps_providers(
 
     def check(in_app: bool) -> str:
         torch_side = ball_and_player()
-        return str(export_onnx.check(Path("x"), "pose.onnx", torch_side, None, in_app=in_app))
+        classes = {0: "ball", 1: "player"}
+        return str(export_onnx.check(Path("x"), "a.onnx", torch_side, None, classes, in_app=in_app))
 
     assert check(False) == "box 0, keypoint 0, score 0 on CPU"
     assert check(True) == "box 0, keypoint 0, score 0 on DirectML"
@@ -463,11 +464,77 @@ def test_the_saved_file_is_checked_on_the_apps_providers(
 
     onnx_side[1][0, 0, 0] = 1.75  # a score 0.03 lower: fine for the app, not for the export
     check(True)
-    with pytest.raises(SystemExit, match="pose.onnx on CPU differs"):
+    with pytest.raises(SystemExit, match="a.onnx on CPU differs"):
         check(False)
     onnx_side[0][0, 0, 0] += 0.006  # past the limit for coordinates
-    with pytest.raises(SystemExit, match="pose.onnx on DirectML differs"):
+    with pytest.raises(SystemExit, match="a.onnx on DirectML differs"):
         check(True)
+
+
+def two_people() -> list[Any]:
+    """Pose output, background column first: a clear person, an unsure one, and two empty queries."""
+    boxes = np.array(
+        [[[0.3, 0.6, 0.08, 0.3], [0.7, 0.6, 0.08, 0.3], [0.5, 0.2, 0.1, 0.1], [0.1, 0.1, 0.1, 0.1]]]
+    )
+    logits = np.array([[[-9.0, 2.0], [-9.0, -1.2], [-9.0, -9.0], [-9.0, -9.0]]])  # 0.88 and 0.23
+    keypoints = np.zeros((1, 4, 34, 8))
+    keypoints[:, :2, 17:, :3] = 0.5, 0.7, 2.0
+    return [boxes, logits, keypoints]
+
+
+ANKLE = 17 + detect.LEFT_ANKLE  # in the person column's half of the slots
+
+
+@pytest.mark.parametrize(
+    "changes, passes",
+    [
+        ([(2, (0, 0, 17 + 9, 0), 0.52)], True),
+        ([(2, (0, 0, 17 + 9, 2), 0.5)], True),
+        ([(2, (0, 1, ANKLE, 0), 0.6), (1, (0, 1, 1), -1.8)], True),
+        ([(1, (0, 0, 0), -1.0)], True),
+        ([(1, (0, 2, 1), -0.95)], True),  # 0.28, under the app's floor
+        ([(2, (0, 0, ANKLE, 0), 0.506)], False),
+        ([(2, (0, 0, 17 + detect.RIGHT_ANKLE, 1), 0.706)], False),
+        ([(2, (0, 0, ANKLE, 2), 1.0)], False),
+        ([(1, (0, 0, 1), -9.0)], False),
+        ([(1, (0, 2, 1), 0.0)], False),
+    ],
+    ids=[
+        "moved wrist",
+        "less visible wrist",
+        "unsure person",
+        "background score",
+        "extra unsure person",
+        "moved left ankle",
+        "moved right ankle",
+        "less visible ankle",
+        "missing person",
+        "extra person",
+    ],
+)
+def test_pose_is_held_to_what_the_app_reads(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch, changes: Any, passes: bool
+) -> None:
+    onnx_side = two_people()
+    for output, where, value in changes:
+        onnx_side[output][where] = value
+
+    def session(path: str, options: Any, providers: list[str]) -> SimpleNamespace:
+        return SimpleNamespace(run=lambda *_: onnx_side, get_providers=lambda: providers)
+
+    monkeypatch.setattr(export_onnx.ort, "InferenceSession", session)
+
+    def check(in_app: bool) -> None:
+        classes = {1: "person"}
+        export_onnx.check(Path("x"), "pose.onnx", two_people(), None, classes, in_app=in_app)
+
+    if passes:
+        check(in_app=True)
+    else:
+        with pytest.raises(SystemExit, match="pose.onnx on .* differs"):
+            check(in_app=True)
+    with pytest.raises(SystemExit, match="pose.onnx on CPU differs"):
+        check(in_app=False)  # the strict check still covers every output
 
 
 def test_the_export_ends_with_one_summary(

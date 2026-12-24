@@ -43,9 +43,6 @@ COORD_LIMIT = 0.005
 # That run is only held to the queries the app reads (detect.py's lowest floor): among the unsure
 # ones, a different proposal can be picked.
 APP_FLOOR = 0.15
-# An ONNX query this sure has to be in torch's output too. The margin keeps scores sitting at the
-# floor from failing it.
-NEW_SCORE = APP_FLOOR + APP_TOLERANCE
 SEEN = 0.5  # a keypoint torch is no surer of than this is not compared
 # In half precision, on DirectML, its keypoints moved by 0.049 of the picture and its scores by 0.19.
 FULL_PRECISION = "pose.onnx"
@@ -103,7 +100,8 @@ def compare(
             gap = np.abs(got[2][match][seen] - expected[2][query][seen])
             gaps["keypoint"].append(gap[:, :2].max())
             gaps["score"].append(gap[:, 2].max())
-    for query in np.flatnonzero(got[1].max(1) >= NEW_SCORE):
+    # The margin keeps scores sitting at the floor from counting as new finds.
+    for query in np.flatnonzero(got[1].max(1) >= max(floor, APP_FLOOR) + APP_TOLERANCE):
         pair(got, query, expected)
 
     worst = {kind: float(np.max(found)) for kind, found in gaps.items()}  # np.max passes NaN on
@@ -120,8 +118,24 @@ def called(provider: str) -> str:
     return provider.removesuffix("ExecutionProvider").replace("Dml", "DirectML")
 
 
-def check(path: Path, name: str, torch_side: list[Any], image: Any, *, in_app: bool) -> str:
-    """Compare a file with torch: strictly on the CPU, or with the app's own session and limits."""
+def ankles_only(outputs: list[Any], person: int) -> list[Any]:
+    """The part of the pose model's output that Detector.ankles reads, and the boxes to pair by."""
+    boxes, logits, keypoints = outputs
+    feet = [person * 17 + detect.LEFT_ANKLE, person * 17 + detect.RIGHT_ANKLE]
+    return [boxes, logits[..., [person]], keypoints[:, :, feet]]
+
+
+def check(
+    path: Path,
+    name: str,
+    torch_side: list[Any],
+    image: Any,
+    classes: dict[int, str],
+    *,
+    in_app: bool,
+) -> str:
+    """Compare a file with torch: strictly on the CPU, or with the app's own session and limits.
+    In the app, all that counts of the pose model is what it reads: the ankles of clear people."""
     if in_app:
         session = detect._session(path)
         limits = {"tolerance": APP_TOLERANCE, "floor": APP_FLOOR}
@@ -133,6 +147,10 @@ def check(path: Path, name: str, torch_side: list[Any], image: Any, *, in_app: b
     provider = called(session.get_providers()[0])  # the one in use, not the one asked for
     names = ["dets", "labels", "keypoints"][: len(torch_side)]
     found = session.run(names, {"input": image})
+    if in_app and "person" in classes.values():
+        person = next(column for column, kind in classes.items() if kind == "person")
+        torch_side, found = ankles_only(torch_side, person), ankles_only(found, person)
+        limits["floor"] = detect.POSE_FLOOR
     return f"{compare(f'{name} on {provider}', torch_side, found, **limits)} on {provider}"
 
 
@@ -149,10 +167,11 @@ def finish(
 ) -> str:
     """Check the full-precision export, halve it (not pose), check the result as the app runs it,
     and only then put it in models/. Returns its line of the summary."""
-    exported = check(full, name, torch_side, image, in_app=False)
+    exported = check(full, name, torch_side, image, classes, in_app=False)
     saved, precision = (full, "full") if name == FULL_PRECISION else (halve(full), "half")
     try:
-        gaps = check(saved, f"{name} in {precision} precision", torch_side, image, in_app=True)
+        tried = f"{name} in {precision} precision"
+        gaps = check(saved, tried, torch_side, image, classes, in_app=True)
     except SystemExit as stop:
         if saved != full:
             raise
