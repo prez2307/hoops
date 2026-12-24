@@ -49,13 +49,13 @@ tests/         one test file per module, plus test_layers.py
 
 ## Order
 
-Task 1, 2 and 3 first. Then four lanes with no shared files can run side by side: **A** 4 -> 7, **B** 5 -> 8, **C** 6, **D** 10. Lane B uses a made-up `read` function, so it does not wait for C. Task 9 follows 7 and 8. Task 11 joins everything.
+Task 1 first. Then 2, 3 and 6 side by side. When 2 and 3 are merged, three lanes with no shared files run side by side: **A** 4 -> 7, **B** 5 -> 8, **D** 9 and 10. Each lane has its own git worktree under `.worktrees/` and merges into `build/video-to-replay` after its review. Lane B uses a made-up `read` function, so it does not wait for 6. Task 11 joins everything.
 
 ---
 
 ### Task 1: Project and video clock
 
-**Files:** Create `pyproject.toml`, `.gitignore`, `THIRD_PARTY.md`, `film/vision/video.py`, `tests/test_video.py`, `tests/test_layers.py`
+**Files:** Create `pyproject.toml`, `THIRD_PARTY.md`, `film/vision/video.py`, `tests/test_video.py`, `tests/test_layers.py`
 
 **Interfaces:**
 - Produces:
@@ -65,7 +65,7 @@ Task 1, 2 and 3 first. Then four lanes with no shared files can run side by side
   - `browser_copy(src: Path, dst: Path) -> None` (H.264, 720p, same timestamps)
   - `playback_rate(path: Path, start_s: float, end_s: float) -> float` (share of frames that are not repeats of the one before)
 
-- [ ] **Step 1:** `git init` in `~/hoops`, create the package, and ignore `data/`, `models/`, `*.mp4`, `*.webm`. Port the chunked-reading idea and the H.264 writer from CourtIntel `pipeline/video.py`, replacing its frame-count timing.
+- [ ] **Step 1:** Create the package. The repository and `.gitignore` exist. Declare every dependency of this plan now, so later lanes never edit `pyproject.toml` or `uv.lock`: `av`, `opencv-python-headless`, `numpy`, `scipy`, `sqlalchemy`, `alembic`, `fastapi`, `uvicorn`, `pydantic`, and `onnxruntime-directml` on Windows or `onnxruntime` elsewhere; dev group `pytest`, `mypy`, `ruff`, `httpx`, `scipy-stubs`. An optional `export` extra holds `rfdetr`, `onnx` and `huggingface-hub`, and is never installed on the Mac. `THIRD_PARTY.md` carries the MIT notices of ClutchMetrics and CourtIntel. Port the chunked-reading idea and the H.264 writer from CourtIntel `pipeline/video.py`, replacing its frame-count timing.
 - [ ] **Step 2: Write the failing tests.** The fixture writes a 3 s video with PyAV whose frame times are `[0.5, 0.533, 0.6, 0.633, ...]` and paints the frame index into the pixels.
 
 ```python
@@ -95,7 +95,7 @@ def test_phone_rotation_swaps_size(rotated):      # stored 640x360 with a 90 deg
 
 ### Task 2: Court rules and shared types
 
-**Files:** Create `film/domain/court.py`, `film/domain/types.py`, `tests/test_court.py`
+**Files:** Create `film/domain/court.py`, `film/domain/types.py`, `tests/test_court.py`, `tests/fixtures/hazen_352.json`, `tests/play.py`
 
 **Interfaces:**
 - Produces:
@@ -111,6 +111,9 @@ def test_phone_rotation_swaps_size(rotated):      # stored 640x360 with a 90 deg
     - `Track(id, side: Literal["home","away","ref","other"], number: str | None, player_id: int | None)`
     - `Event(id, t, type, side, track, result, value, x, y, to_track, confidence, status)`, type in `pass, steal, shot, rebound, turnover, whistle`
     - `Possession(id, start, end, offense, defense, event_ids, result)`
+    - `AnchorPoint(id: str, side: str, number: str | None, px: tuple[float, float], sure: bool)` and `Anchor(t: float, players: list[AnchorPoint], ball: tuple[float, float] | None)`
+  - `tests/play.py`: `load(name) -> tuple[dict[int, list[Position]], list[BallPoint], list[Track], dict[str, tuple[float, float, float]]]` (people, ball, tracks, rims) from a fixture
+  - `tests/fixtures/hazen_352.json`: the hand-traced play in `mockups/index.html`, in the shape `load` reads. Tasks 9 and 10 both use it
 
 - [ ] **Step 1: Write the failing tests.**
 
@@ -131,7 +134,7 @@ def test_zones():
 
 - [ ] **Step 2:** Run `uv run pytest tests/test_court.py -v`. Expected: FAIL.
 - [ ] **Step 3:** Implement. On a high school court the arc runs straight to the baseline beside the basket, so corner threes use the same 19.75 ft distance from the sideline-to-rim centre line for x below 5.25.
-- [ ] **Step 4:** Run again. Expected: PASS. Commit `feat: court rules and shared types`.
+- [ ] **Step 4:** Run again. Expected: PASS. Export the traced play and add a test that it loads with ten players and a ball path. Commit `feat: court rules and shared types`.
 
 ### Task 3: Storage and resumable jobs
 
@@ -183,7 +186,7 @@ Fill the three named tests with the assertions written in their comments.
   - `ankles(frame) -> list[tuple[tuple[float, float], tuple[float, float], float]]`
   - `providers() -> list[str]`: DirectML, then CoreML, then CPU, using whichever is installed
 
-- [ ] **Step 1:** `fetch_models.py` downloads `raghav1210gupta/clutchmetrics-models` (242 MB: `rfdetr_basketball_v2/best`, `rfdetr_5class/checkpoint_best_total.pth`) and RF-DETR's pretrained person-keypoint checkpoint into `models/`, and records file hashes in `models.lock.json`. `export_onnx.py` runs once on the Mac and writes `people.onnx` (576 px), `details.onnx` (384 px) and `pose.onnx`.
+- [ ] **Step 1:** `fetch_models.py` downloads `raghav1210gupta/clutchmetrics-models` (242 MB: `rfdetr_basketball_v2/best`, `rfdetr_5class/checkpoint_best_total.pth`) and RF-DETR's pretrained person-keypoint checkpoint into `models/`, and records file hashes in `models.lock.json`. Checkpoints are loaded with `weights_only=True`, since a `.pth` file can run code. `export_onnx.py` runs once on the Windows PC and writes `people.onnx` (576 px), `details.onnx` (384 px) and `pose.onnx`.
 - [ ] **Step 2: Write the failing tests** with a fake ONNX session, so no weights are needed.
 
 ```python
@@ -200,7 +203,7 @@ def test_same_ball_seen_in_two_crops_is_returned_once(fake): ...
 
 - [ ] **Step 3:** Run `uv run pytest tests/test_detect.py -v`. Expected: FAIL.
 - [ ] **Step 4:** Implement. People at 15 frames a second, ball at every frame, numbers and rims twice a second, ankles 5 times a second. Keep ball candidates down to 0.15 confidence, because the path step chooses.
-- [ ] **Step 5:** Run again. Expected: PASS. Then `uv run python -m film.vision.detect mockups/layup.jpg` prints at least 6 players and 1 rim. Commit `feat: detectors through ONNX Runtime`.
+- [ ] **Step 5:** Run again. Expected: PASS. The model download, the export and `uv run python -m film.vision.detect mockups/layup.jpg` (at least 6 players and 1 rim) run on the PC in Task 11, never on the Mac. Commit `feat: detectors through ONNX Runtime`.
 
 ### Task 5: Camera solve
 
@@ -211,12 +214,13 @@ def test_same_ball_seen_in_two_crops_is_returned_once(fake): ...
 - Produces:
   - `find_marks(video: Path, times: list[float], read: Callable[[np.ndarray], dict[str, tuple[float, float, bool]]]) -> dict[float, dict[str, tuple[float, float]]]` (no user input; `read` returns x, y and sure, and Task 11 passes one that uses Codex)
   - `@dataclass Lens: position: np.ndarray; k1: float`
-  - `@dataclass View: t: float; f: float; rot: np.ndarray; ok: bool; err_ft: float`
+  - `@dataclass View: t: float; lens: Lens; f: float; rot: np.ndarray; ok: bool; err_ft: float` (the view carries its lens, because a camera that is moved mid-game has a second position)
   - `solve_marks(marks: dict[float, dict[str, tuple[float, float]]], size, court) -> tuple[Lens, dict[float, View]]`
-  - `follow(video: Path, lens, marked: dict[float, View], people: Callable[[float], list[Box]], start_s, end_s) -> list[View]`
-  - `to_pixel(lens, view, xyz) -> tuple[float, float]`
-  - `to_floor(lens, view, px, z=0.0) -> tuple[float, float]`
-  - `floor_error(lens, view, px, pixel_error=2.0) -> float` (feet)
+  - `follow(video: Path, marked: dict[float, View], people: Callable[[float], list[Box]], start_s, end_s) -> list[View]`
+  - `find_again(video: Path, views: list[View], read, people) -> list[View]` (for every stretch of 5 s or more with `ok=False`, finds marks inside it, solves a new lens and follows again)
+  - `to_pixel(view, xyz) -> tuple[float, float]`
+  - `to_floor(view, px, z=0.0) -> tuple[float, float]`
+  - `floor_error(view, px, pixel_error=2.0) -> float` (feet)
 
 - [ ] **Step 1: Write the failing tests** on a made-up camera at `(42, 75, 14)` with 1920x1080 frames and 1 px of random error on each mark.
 
@@ -224,7 +228,7 @@ def test_same_ball_seen_in_two_crops_is_returned_once(fake): ...
 def test_recovers_camera_and_a_rim_it_was_not_given(cam):
     lens, views = solve_marks(cam.marks(without=["left_rim"]), cam.size, Court())
     assert np.linalg.norm(lens.position - cam.position) < 1.5
-    assert feet_off_rim(lens, views, "left_rim") < 0.5
+    assert feet_off_rim(views, "left_rim") < 0.5
 
 def test_unsure_points_are_dropped(cam_video): ...     # read returns rim 17 px off with sure=False -> not in the marks
 
@@ -232,7 +236,7 @@ def test_one_wrong_frame_is_outvoted(cam_video): ...
     # read swaps left and right on 1 of 8 frames -> that frame is dropped, camera still within 1.5 ft
 
 def test_court_is_found_again_after_the_camera_moves(cam_video_that_jumps): ...
-    # new marks are requested from frames after the jump, and those views end up ok=True
+    # find_again: new marks come from frames after the jump, and those views end up ok=True with a new lens
 
 def test_no_court_means_no_positions(cam_video): ...    # read finds nothing on any frame -> every view ok=False, no error raised
 
@@ -241,7 +245,7 @@ def test_floor_and_pixel_are_opposites(cam): ...      # to_floor(to_pixel(p)) ==
 def test_depth_error_grows_with_distance(cam): ...     # far corner floor_error > near sideline floor_error
 
 def test_moved_camera_is_not_trusted(cam_video_that_jumps): ...
-    # views after the jump have ok=False, so no positions are produced from them
+    # follow alone, before find_again: views after the jump have ok=False
 ```
 
 - [ ] **Step 2:** Run `uv run pytest tests/test_camera.py -v`. Expected: FAIL.
@@ -257,7 +261,7 @@ def test_moved_camera_is_not_trusted(cam_video_that_jumps): ...
   - `sheet(images: list[tuple[str, np.ndarray]], columns: int) -> np.ndarray` (labelled contact sheet)
   - `ask(prompt: str, images: list[Path], schema: type[T]) -> T | None` where `T` is a Pydantic model
   - `class PlanLimit(Exception): retry_at: datetime | None`; `class SignedOut(Exception)`
-  - Schemas: `Anchors(frames: list[AnchorFrame])` with `AnchorFrame(frame, ball: Point | None, players: list[AnchorPlayer])` and `AnchorPlayer(id, team, number, foot_x, foot_y, sure)`, `PlayLog(events: list[LoggedEvent])` with `LoggedEvent(frame, type, team, player, to_player, result, value, sure)`, `CourtPoints(points: list[CourtPoint])` with `CourtPoint(name, x, y, sure)`, `Scoreboard(home: str | None, away: str | None, home_score: int | None, away_score: int | None)`, `ShotCheck(shooter: str | None, made: bool | None, value: Literal[1, 2, 3] | None, passer: str | None, sure: bool)`, `Numbers(reads: dict[str, str | None])`, `Whistle(kind: Literal["foul","violation","out_of_bounds","timeout","unclear"])`
+  - Schemas: `Anchors(frames: list[AnchorFrame])` with `AnchorFrame(frame, ball: Point | None, players: list[AnchorPlayer])` and `AnchorPlayer(id, team: Literal["light", "dark"], number, foot_x, foot_y, sure)`, `PlayLog(events: list[LoggedEvent])` with `LoggedEvent(frame, type, team, player, to_player, result, value, sure)`, `CourtPoints(points: list[CourtPoint])` with `CourtPoint(name, x, y, sure)`, `Scoreboard(home: str | None, away: str | None, home_score: int | None, away_score: int | None)`, `ShotCheck(shooter: str | None, made: bool | None, value: Literal[1, 2, 3] | None, passer: str | None, sure: bool)`, `Numbers(reads: list[NumberRead])` with `NumberRead(label: str, number: str | None)`, `Whistle(kind: Literal["foul","violation","out_of_bounds","timeout","unclear"])`
 
 - [ ] **Step 1: Write the failing tests** using a fake `codex` program placed first on `PATH`.
 
@@ -272,10 +276,11 @@ def test_api_keys_are_never_passed(fake_codex, monkeypatch):
     ask("hi", [], Whistle)
     assert "OPENAI_API_KEY" not in fake_codex.last_env
 def test_astra_is_named_every_time(fake_codex): ...    # arguments contain "-m", "gpt-6.3-astra"
+def test_every_schema_is_strict(): ...                 # every object: additionalProperties false, all properties required, no free-form dicts
 ```
 
 - [ ] **Step 2:** Run `uv run pytest tests/test_codex.py -v`. Expected: FAIL.
-- [ ] **Step 3:** Implement with `codex exec -m gpt-6.3-astra --ephemeral --skip-git-repo-check -s read-only --output-schema <file> -o <file> -i <image>` in an empty temporary folder, prompt on standard input, 180 s limit, eight calls at a time, dropping to four, two and one whenever the plan pushes back. Name the model every time, because the owner's default is a different one. Remove `OPENAI_API_KEY` and `CODEX_API_KEY` from its environment, so it can only use the plan. The runner treats `PlanLimit` as "wait and retry" and `SignedOut` as "pause and tell the owner".
+- [ ] **Step 3:** Implement with `codex exec -m gpt-6.3-astra --ephemeral --skip-git-repo-check -s read-only --output-schema <file> -o <file> -i <image>` in an empty temporary folder, prompt on standard input, 180 s limit, eight calls at a time, dropping to four, two and one whenever the plan pushes back. Name the model every time, because the owner's default is a different one. Find the program with `shutil.which`, since on Windows it is `codex.cmd`. Remove `OPENAI_API_KEY` and `CODEX_API_KEY` from its environment, so it can only use the plan. Task 11 makes the runner treat `PlanLimit` as "wait and retry" and `SignedOut` as "pause and tell the owner".
 - [ ] **Step 4:** Run again. Expected: PASS. Commit `feat: Codex checks on the ChatGPT plan`.
 
 ### Task 7: Tracking and identity
@@ -283,13 +288,12 @@ def test_astra_is_named_every_time(fake_codex): ...    # arguments contain "-m",
 **Files:** Create `film/vision/track.py`, `film/vision/identity.py`, `tests/test_track.py`, `tests/test_identity.py`
 
 **Interfaces:**
-- Consumes: `Detector` output, `View`, `to_floor`, `floor_error`
+- Consumes: `Detector` output, `View`, `to_floor`, `floor_error`, `Anchor`, `AnchorPoint`
 - Produces:
-  - `@dataclass Anchor: t: float; players: list[AnchorPoint]; ball: tuple[float, float] | None` and `AnchorPoint(id: str, side: str, number: str | None, px: tuple[float, float], sure: bool)` in `film/domain/types.py`
   - `anchor_times(start_s, end_s, crowded: list[tuple[float, float]]) -> list[list[float]]` (groups of four, 1.5 s apart, 0.3 s in crowded spans, sharing one frame with the next group)
   - `chain(groups: list[list[Anchor]]) -> list[Anchor]` (one set of ids across groups, matched on the shared frame)
-  - `pull(tracks, anchors, views, lens) -> tuple[dict[int, list[Position]], dict[int, str]]` (joins and splits tracks so each follows one anchor id)
-  - `follow_people(boxes: dict[float, list[Box]], ankles, views, lens, colors) -> dict[int, list[Position]]`
+  - `pull(tracks, anchors, views) -> tuple[dict[int, list[Position]], dict[int, str]]` (joins and splits tracks so each follows one anchor id)
+  - `follow_people(boxes: dict[float, list[Box]], ankles, views, colors) -> dict[int, list[Position]]`
   - `join(tracks, looks: dict[int, np.ndarray], sides, numbers) -> dict[int, int]` (old id to joined id)
   - `smooth(points: list[Position]) -> list[Position]`
   - `sides(colors, votes) -> dict[int, str]` (two shirt groups; the lighter is `home`; no colours are asked for)
@@ -328,24 +332,24 @@ def test_without_a_roster_three_agreeing_reads_are_needed(): ...
 **Interfaces:**
 - Consumes: ball and rim `Box`es, `Position`s, `View`, `to_pixel`
 - Produces:
-  - `choose_path(candidates, views, lens) -> list[tuple[float, float, float, bool]]` (t, px, py, seen)
+  - `choose_path(candidates, views) -> list[tuple[float, float, float, bool]]` (t, px, py, seen)
   - `segment(path, people: dict[int, list[Position]], rims) -> list[Segment]`
   - `@dataclass Segment: start: float; end: float; state: str; holder: int | None; start_at: Contact | None; end_at: Contact | None`
   - `@dataclass Contact: kind: Literal["hands","floor","board","rim"]; xyz: tuple[float, float, float]; err_ft: float`
-  - `fly(points, start_at, end_at, views, lens, rate=1.0) -> list[BallPoint]`
+  - `fly(points, start_at, end_at, views, rate=1.0) -> list[BallPoint]`
   - `sounds(video: Path, start_s, end_s) -> list[tuple[float, Literal["thump","whistle"]]]` (empty when there is no soundtrack)
-  - `ball_track(candidates, anchors, sounds, people, rims, views, lens) -> list[BallPoint]`
+  - `ball_track(candidates, anchors, sounds, people, rims, views, rate=1.0) -> list[BallPoint]`
 
 - [ ] **Step 1:** Port `link_ball_path`, `fill_ball_gaps` and `printed_ball_pair` from ClutchMetrics, replacing its camera path with our `View`s.
 - [ ] **Step 2: Write the failing tests** with a made-up shot from `(22, 30, 8)` to the left rim, seen by Task 5's camera with 1.5 px of error.
 
 ```python
 def test_shot_tied_at_both_ends_is_right_in_the_middle(shot):
-    pts = fly(shot.pixels, shot.hands, shot.rim, shot.views, shot.lens)
+    pts = fly(shot.pixels, shot.hands, shot.rim, shot.views)
     assert max(dist(p, shot.truth(p.t)) for p in pts) < 1.5
 
 def test_flight_with_one_loose_end_has_no_height(shot):
-    pts = fly(shot.pixels, shot.hands, None, shot.views, shot.lens)
+    pts = fly(shot.pixels, shot.hands, None, shot.views)
     assert all(p.z is None and p.err_ft > 3 and not p.seen for p in pts)
 
 def test_slow_motion_uses_the_playback_rate(shot_at_half_speed): ...   # rate=0.5 -> still under 1.5 ft
@@ -363,18 +367,18 @@ def test_silent_video_still_works(silent): ...
 
 ### Task 9: Events and possessions
 
-**Files:** Create `film/domain/events.py`, `film/domain/possessions.py`, `tests/test_events.py`, `tests/fixtures/hazen_352.json`
+**Files:** Create `film/domain/events.py`, `film/domain/possessions.py`, `tests/test_events.py`
 
 **Interfaces:**
-- Consumes: `Position`, `BallPoint`, `Track`, `shot_value`
+- Consumes: `Position`, `BallPoint`, `Track`, `shot_value`, `load` from `tests/play.py`
 - Produces:
   - `find_events(people, ball, tracks, rims) -> list[Event]`
   - `possessions(events, people, ball) -> list[Possession]`
-  - `reconcile(rules: list[Event], logged: list[Event]) -> list[Event]` (same type and side within 1.5 s is a match: keep the rule's time and place, raise confidence; anything in only one list is doubtful)
+  - `reconcile(rules: list[Event], logged: list[Event]) -> list[Event]` (same type and side within 1.5 s is a match, and a foul Astra logs is a `whistle` event: keep the rule's time and place, raise confidence; anything in only one list is doubtful)
   - `doubtful(event) -> str | None` (the question for a second look, or None)
   - `apply_check(event, answer: ShotAnswer) -> Event`, where `ShotAnswer` is a domain dataclass with the same fields as `ShotCheck`
 
-- [ ] **Step 1:** Port the holder, pass, steal, shot and made rules from ClutchMetrics `match_events.py`, in feet, working on court positions instead of pixels. Export the mockup's hand-traced play at 3:52 to `hazen_352.json`.
+- [ ] **Step 1:** Port the holder, pass, steal, shot and made rules from ClutchMetrics `match_events.py`, in feet, working on court positions instead of pixels.
 - [ ] **Step 2: Write the failing tests.**
 
 ```python
@@ -396,7 +400,7 @@ def test_foul_only_astra_saw_is_kept_for_a_second_look(): ...
 ```
 
 - [ ] **Step 3:** Run `uv run pytest tests/test_events.py -v`. Expected: FAIL.
-- [ ] **Step 4:** Implement. Astra logs each possession from frames at 2 a second, with track letters drawn on the players. An event is doubtful when only one source saw it, the ball was unseen for over 0.5 s around it, the player is unknown, the shot is within 3 ft of the line, or make and miss both fit. Checks use 12 frames from 1.5 s before to 2 s after, with a letter drawn on each player.
+- [ ] **Step 4:** Implement. Astra logs each possession from frames at 2 a second, with track letters drawn on the players. An event is doubtful when only one source saw it, the ball was unseen for over 0.5 s around it, the player is unknown, the shot is within 3 ft of the line, or make and miss both fit. These drawings and requests are built in Task 11; this task holds the rules. Checks use 12 frames from 1.5 s before to 2 s after, with a letter drawn on each player.
 - [ ] **Step 5:** Run again. Expected: PASS. Commit `feat: events and possessions`.
 
 ### Task 10: Web app: games, Replay, Review
@@ -434,11 +438,11 @@ test('above view keeps court proportions', () => { /* 84 by 50 within 1% */ })
 
 **Interfaces:**
 - Consumes: everything above
-- Produces: `STEPS: list[Step]` in the order `prepare, camera, detect, anchors, track, identity, ball, log, events, checks, replay`; commands `film serve` and `film run <game>`
+- Produces: `STEPS: list[Step]` in the order `prepare, detect, court, camera, anchors, track, identity, ball, log, events, checks, replay` (`court` finds marks and solves once per game; `camera` follows and calls `find_again` per chunk; crowded spans for anchors come from overlapping boxes in `detect`); commands `film serve` and `film run <game>`
 
 - [ ] **Step 1: Write the failing test:** a made-up 70 s game (three chunks, painted rectangles as players, fake detector and fake Codex) goes from upload to a replay JSON. Track ids carry across chunk edges, and a possession that spans two chunks appears once.
 - [ ] **Step 2:** Run `uv run pytest tests/test_whole_game.py -v`. Expected: FAIL.
-- [ ] **Step 3:** Implement `steps.py`. Anchors and the play log run beside detection, since they wait on Astra and not on this computer. Detection for the next chunk runs while the current chunk is tracked. Finished possessions appear in the app at once. Doubtful events are checked shots first.
+- [ ] **Step 3:** Implement `steps.py`, and extend `runner.py` so steps that wait on Astra run in their own threads. Anchors and the play log run beside detection, since they wait on Astra and not on this computer. Detection for the next chunk runs while the current chunk is tracked. Finished possessions appear in the app at once. Doubtful events are checked shots first.
 - [ ] **Step 4:** Run the full suite: `uv run pytest -q && npm --prefix web test`. Expected: PASS.
 - [ ] **Step 5:** `setup.ps1` installs uv, ffmpeg, Codex CLI and the project for the current user, and downloads the models. The owner signs in to Codex on the PC.
 - [ ] **Step 6:** On the PC, add the public Hazen game and touch nothing else. Done when the game finishes, survives one deliberate stop and restart, and Replay plays any possession in time with the video. Fix what breaks, with a failing test first.
