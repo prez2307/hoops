@@ -24,15 +24,16 @@ from sqlalchemy.orm import Session
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from film.api.replay import FixedType, Replay, ReplayEvent, browser_key, replay_key
 from film.domain.types import EventResult, Side
 from film.pipeline import db
+from film.pipeline.replay import FixedType, Replay, ReplayEvent, browser_key, replay_key
 from film.pipeline.runner import CHUNK_S, WHOLE
 from film.pipeline.store import LocalStore, Store
 
 HOST = "127.0.0.1"
 PORT = 8000
 PIECE = 8 * 1024 * 1024
+NO_ROOM = "There isn't enough free space on this computer."
 LAST_STEP = "replay"  # a game is ready when this pipeline step has finished
 WEB = Path(__file__).parents[2] / "web" / "dist"
 
@@ -157,11 +158,11 @@ def _steps(session: Session, game: db.Game) -> list[StepProgress]:
     return list(steps.values())
 
 
-def _possession_of(event: db.Event, possessions: list[db.Possession]) -> int | None:
+def _possession_of(known: int | None, t: float, possessions: list[db.Possession]) -> int | None:
     """An event put back from a fix does not say which possession it is in, so go by time."""
-    if event.possession_id is not None:
-        return event.possession_id
-    return next((p.id for p in possessions if p.start <= event.t < p.end), None)
+    if known is not None:
+        return known
+    return next((p.id for p in possessions if p.start <= t < p.end), None)
 
 
 def create_app(
@@ -233,15 +234,18 @@ def create_app(
                 video.parent.mkdir(parents=True, exist_ok=True)
                 received = part.stat().st_size if part.exists() else 0
                 if shutil.disk_usage(part.parent).free < size - received:
-                    raise HTTPException(507, "There isn't enough free space on this computer.")
+                    raise HTTPException(507, NO_ROOM)
                 if offset == received and piece:
                     if offset + len(piece) > size:
                         raise HTTPException(400, "More arrived than the file's size.")
                     # Even a torn write leaves a correct beginning, and the size says how much.
-                    with part.open("ab") as file:
-                        file.write(piece)
-                        file.flush()
-                        os.fsync(file.fileno())
+                    try:
+                        with part.open("ab") as file:
+                            file.write(piece)
+                            file.flush()
+                            os.fsync(file.fileno())
+                    except OSError as problem:
+                        raise HTTPException(507, NO_ROOM) from problem
                     received += len(piece)
                 if received < size:
                     return UploadState(received=received, game_id=None)
@@ -293,7 +297,7 @@ def create_app(
                 review=[
                     EventToCheck(
                         **ReplayEvent.model_validate(e).model_dump(),
-                        possession_id=_possession_of(e, plays),
+                        possession_id=_possession_of(e.possession_id, e.t, plays),
                     )
                     for e in session.scalars(doubtful.order_by(db.Event.t, db.Event.id))
                 ],
@@ -324,14 +328,15 @@ def create_app(
             if not store.exists(key):
                 raise HTTPException(404, "The drawing for this possession isn't ready yet.")
             plays = possessions_of(session, row.game_id)
-            events = select(db.Event).where(
-                db.Event.game_id == row.game_id, db.Event.type != "none"
+            pairs = select(db.Event.id, db.Event.possession_id).where(
+                db.Event.game_id == row.game_id
             )
+            known = {event_id: play_id for event_id, play_id in session.execute(pairs)}
             # From the table, not the file, so the owner's fixes show at once.
             mine = [
                 ReplayEvent.model_validate(e)
-                for e in session.scalars(events.order_by(db.Event.t, db.Event.id))
-                if _possession_of(e, plays) == row.id
+                for e in db.load_events(session, row.game_id)
+                if _possession_of(known[e.id], e.t, plays) == row.id
             ]
             saved = Replay.model_validate_json(store.get(key))
             return saved.model_copy(update={"events": mine})
@@ -343,10 +348,17 @@ def create_app(
             raise HTTPException(422, "Nothing to save.")
         with Session(engine) as session, session.begin():
             event = one(session, db.Event, event_id)
-            tracks = select(db.Track.track).where(db.Track.game_id == event.game_id)
-            known = {None, *session.scalars(tracks)}
-            if not {changes.track, changes.to_track} <= known:
+            tracks = select(db.Track.track, db.Track.side).where(db.Track.game_id == event.game_id)
+            sides = {track: side for track, side in session.execute(tracks)}
+            if not {changes.track, changes.to_track} <= {None, *sides}:
                 raise HTTPException(422, "That player isn't in this game.")
+            if "track" in fields:
+                # A player brings their team, and does not stand where the wrong player stood.
+                side = None if changes.track is None else sides[changes.track]
+                if side is not None and side != event.side:
+                    fields.setdefault("side", side)
+                if changes.track != event.track:
+                    fields = {"x": None, "y": None} | fields
             for name, value in fields.items():
                 db.fix_event(session, event, name, value)
             return ReplayEvent.model_validate(event)

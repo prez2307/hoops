@@ -18,16 +18,15 @@ import numpy as np
 from sqlalchemy.orm import Session
 
 ROOT = Path(__file__).parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
-
-from play import load
+sys.path.insert(0, str(ROOT))
 
 from film.api.app import serve
-from film.api.replay import browser_key, replay_key, to_replay
 from film.domain.types import Position, Possession
 from film.pipeline import db
+from film.pipeline.replay import browser_key, replay_key, to_replay
 from film.pipeline.store import LocalStore
 from film.vision.video import browser_copy, probe
+from tests.play import load
 
 data, port = Path(sys.argv[1]), int(sys.argv[2])
 given = Path(sys.argv[3]) if len(sys.argv) > 3 else None
@@ -58,7 +57,7 @@ def film(path: Path) -> None:
         coder.width, coder.height, coder.pix_fmt = W, H, "yuv420p"
         coder.time_base = Fraction(1, 30000)
         t = start
-        for i in range(400):
+        for i in range(600):
             picture = np.full((H, W, 3), 70, np.uint8)
             for bit in range(12):
                 picture[:60, bit * 71 : (bit + 1) * 71] = 235 if i >> bit & 1 else 16
@@ -68,14 +67,14 @@ def film(path: Path) -> None:
             frame.time_base, frame.pts = coder.time_base, round(t * 30000)
             out.mux(stream.encode(frame))
             t += 1 / 30 if i % 3 else 1 / 20
-            if t >= start + 3 * PLAY:
+            if t >= start + 4 * PLAY:
                 break
         out.mux(stream.encode(None))
 
 
 def add_game(engine: object, team: int) -> None:
     with Session(engine) as session, session.begin():  # type: ignore[arg-type]
-        game = db.Game(team_id=team, video="videos/x", start_s=start, duration_s=3 * PLAY)
+        game = db.Game(team_id=team, video="videos/x", start_s=start, duration_s=4 * PLAY)
         session.add(game)
         session.flush()
         named = json.dumps({"name": "Hazen and Lamoille.mp4"})
@@ -100,7 +99,7 @@ def add_game(engine: object, team: int) -> None:
 
         rows = [
             db.Possession(**mine, start=start + i * PLAY, end=start + (i + 1) * PLAY, offense=side)
-            for i, side in enumerate(["home", "away", "home"][: 1 if given else 3])
+            for i, side in enumerate(["home", "away", "home", None][: 1 if given else 4])
         ]
         session.add_all(rows)
         session.flush()
@@ -114,6 +113,7 @@ def add_game(engine: object, team: int) -> None:
             if i == 1:
                 play = replace(play, offense="away", defense="home")
             replay = to_replay(play, there, points if there else [], tracks, [], (W, H))
+            replay.offense = row.offense  # type: ignore[assignment]
             store.put(replay_key(game.id, row.id), replay.model_dump_json().encode())
         shot = {"result": "make", "value": 2, "x": 4.1, "y": 20.8}
         event(rows[0], 1.75, "shot", track=1, **shot)

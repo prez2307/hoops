@@ -1,5 +1,7 @@
 """The web app's API: uploads that resume, exact video ranges, fixes, and who may ask."""
 
+import errno
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -9,15 +11,16 @@ import av
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from play import load
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from film.api import app as api
-from film.api.replay import browser_key, replay_key, to_replay
+from film.domain.possessions import possessions
 from film.domain.types import Possession
 from film.pipeline import db
+from film.pipeline.replay import browser_key, replay_key, to_replay
 from film.pipeline.store import LocalStore
+from tests.play import load
 
 ORIGIN = "http://127.0.0.1:8000"
 SIZE = (854, 480)
@@ -122,6 +125,21 @@ def test_too_much_data_is_refused(world: World) -> None:
     assert world.send(b"abc", 0, b"abcd").status_code == 400
     assert world.send(b"abc", 0, bytes(api.PIECE + 1)).status_code == 413
     assert world.send(b"abc", 0, b"").json()["received"] == 0
+
+
+def test_a_full_disk_is_said_and_the_upload_can_go_on(
+    world: World, clip: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(handle: int) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as broken:
+        broken.setattr("os.fsync", full)
+        answer = world.send(clip, 0, clip[:700])
+    assert answer.status_code == 507
+    assert "enough free space" in answer.json()["detail"]
+    received = world.send(clip, 0, b"").json()["received"]
+    assert world.send(clip, received, clip[received:]).json()["game_id"] is not None
 
 
 def test_progress_is_shown_per_step(world: World) -> None:
@@ -262,6 +280,31 @@ def test_replay_is_cut_to_the_possession(world: World) -> None:
     assert {p.track for p in part.players} == {1, *range(4, 11)}
 
 
+def test_a_ball_that_may_be_far_off_is_sent_as_a_guess(world: World) -> None:
+    people, ball, tracks, _ = load("hazen_352.json")
+    ball = [replace(b, seen=True, err_ft=err) for b, err in zip(ball, [3, 3.1, 12, math.nan])]
+    play = Possession(1, 0, 5, "home", "away", [], None)
+    assert [b[6] for b in to_replay(play, people, ball, tracks, [], SIZE).ball] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+@pytest.mark.parametrize("err", [math.inf, math.nan])
+def test_an_endless_error_still_loads(world: World, err: float) -> None:
+    _, possession, _ = play(world)
+    people, ball, tracks, _ = load("hazen_352.json")
+    people[1] = [replace(p, err_ft=err) for p in people[1]]
+    ball = [replace(b, err_ft=err) for b in ball]
+    drawn = to_replay(Possession(1, 0, 5, "home", "away", [], None), people, ball, tracks, [], SIZE)
+    world.store.put(replay_key(1, possession), drawn.model_dump_json().encode())
+    answer = world.client.get(f"/api/possessions/{possession}/replay")
+    assert answer.status_code == 200
+    assert answer.json()["players"][0]["path"][0][3] > 100
+
+
 def test_a_replay_that_is_not_drawn_yet_says_so(world: World) -> None:
     game = world.game()
     [possession] = world.add(db.Possession(team_id=world.team, game_id=game, start=0, end=5))
@@ -280,7 +323,12 @@ def test_a_fix_saves_the_old_and_the_new_value(world: World) -> None:
     assert (answer.json()["track"], answer.json()["status"]) == (1, "fixed")
     with Session(world.db) as session:
         fixes = {f.field: (f.old_value, f.new_value) for f in session.scalars(select(db.Fix))}
-    assert fixes == {"track": (2, 1), "result": ("make", "make")}
+    assert fixes == {
+        "track": (2, 1),
+        "result": ("make", "make"),
+        "x": (4.1, None),  # where the wrong player stood
+        "y": (20.8, None),
+    }
     replay = world.client.get(f"/api/possessions/{possession}/replay").json()
     assert replay["events"][0]["track"] == 1
     assert world.client.get(f"/api/games/{game}").json()["review"] == []
@@ -290,6 +338,47 @@ def test_not_a_shot_takes_it_out_of_the_replay(world: World) -> None:
     _, possession, shot = play(world)
     assert world.client.put(f"/api/events/{shot}", json={"type": "none"}).status_code == 200
     assert world.client.get(f"/api/possessions/{possession}/replay").json()["events"] == []
+
+
+def test_an_event_that_did_not_happen_decides_no_possession(world: World) -> None:
+    game, _, _ = play(world)
+    mine: dict[str, Any] = {"team_id": world.team, "game_id": game, "status": "fixed"}
+    world.add(
+        db.Event(**mine, t=1.0, type="none", side="away"),
+        db.Event(**mine, t=0.5, type="pass", side="home", track=1),
+        db.Event(**mine, t=1.5, type="pass", side=None),
+        db.Event(team_id=world.team, game_id=world.game(), t=0.7, type="steal", side="away"),
+    )
+    with Session(world.db) as session:
+        events = db.load_events(session, game)
+    # In time order, this game's only, and an unknown side or confidence is not made up.
+    assert [(e.t, e.type, e.side) for e in events] == [
+        (0.5, "pass", "home"),
+        (1.5, "pass", "other"),
+        (1.75, "shot", "home"),
+    ]
+    assert events[1].confidence == 0
+    people, ball, _, _ = load("hazen_352.json")
+    assert possessions(events, people, ball)[0].offense == "home"
+    assert len(possessions(events, people, ball)) == 1
+
+
+def test_another_player_brings_their_team_and_not_the_old_place(world: World) -> None:
+    _, _, shot = play(world)
+
+    def fix(**changes: Any) -> tuple[Any, ...]:
+        saved = world.client.put(f"/api/events/{shot}", json=changes).json()
+        return saved["track"], saved["side"], saved["x"], saved["y"]
+
+    assert fix(track=2) == (2, "home", 4.1, 20.8)  # the same player, confirmed
+    assert fix(track=7) == (7, "away", None, None)
+    with Session(world.db) as session:
+        fixes = [(f.field, f.new_value) for f in session.scalars(select(db.Fix))]
+    # Saved as fixes too, so they outlive the next run of the events step.
+    assert {("side", "away"), ("x", None), ("y", None)} <= set(fixes)
+    assert fix(track=1, x=5, y=6) == (1, "home", 5, 6)
+    assert fix(track=None) == (None, "home", None, None)
+    assert fix(track=7, side="home") == (7, "home", None, None)  # what the owner sends wins
 
 
 @pytest.mark.parametrize(

@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { useApi, videoUrl, type Game, type Possession, type Replay as Play } from '../api'
 import { at, ballAt, playerAt, useFilm } from '../clock'
 import {
   BLUE, GUESS, HEIGHT, INK, ORANGE, RED, WIDTH,
-  attacksLeft, colour, flat, floor, holds, hoops, project, routes, viewOf, type CameraName,
+  attacksLeft, colour, flat, floor, holds, hoops, project, roleOf, routes, viewOf, type CameraName,
 } from '../court'
 import { clock, nameOf, say, shirts, upper } from '../words'
 
@@ -75,13 +75,12 @@ function Diagram({ play, t, camera, follow, onFollow }: {
     setTurn((now) => ({ yaw: now.yaw + by[0]!, tilt: now.tilt + by[1]! }))
   }
 
-  const offense = play.offense ?? 'home'
   const marks = play.players
     .flatMap((player) => {
       const spot = playerAt(player.path, t)
       if (!spot) return []
       const [x, y, near] = project(view, spot.x, spot.y)
-      return [{ player, x, y, near, unsure: spot.unsure, attacks: player.side === offense }]
+      return [{ player, x, y, near, unsure: spot.unsure, role: roleOf(player.side, play.offense), attacks: player.side === play.offense }]
     })
     .sort((a, b) => Number(a.attacks) - Number(b.attacks) || a.near - b.near)
   const ball = ballAt(play.ball, t)
@@ -109,7 +108,7 @@ function Diagram({ play, t, camera, follow, onFollow }: {
       {routes(view, play, t, follow).map((r, i) => (
         <path key={i} data-route={r.kind} d={r.d} fill="none" stroke={r.colour} strokeWidth={r.width} opacity={r.opacity} strokeDasharray={r.dash} strokeLinejoin="round" strokeLinecap={r.dash ? 'butt' : 'round'} />
       ))}
-      {last(marks, (m) => m.player.track === follow).map(({ player, x, y, unsure, attacks }) => {
+      {last(marks, (m) => m.player.track === follow).map(({ player, x, y, unsure, role, attacks }) => {
         const on = follow === player.track
         const c = colour(player.side)
         const number = player.number ?? '?'
@@ -121,8 +120,8 @@ function Diagram({ play, t, camera, follow, onFollow }: {
         const select = () => onFollow(player.track)
         return (
           <g
-            key={player.track} data-track={player.track} role="button" tabIndex={0} aria-pressed={on} opacity={unsure ? GUESS : 1}
-            aria-label={`Follow ${nameOf(play.players, player.track, player.side)}, ${attacks ? 'offense' : 'defense'}, ${shirts(player.side)}${unsure ? ', position is a guess' : ''}`}
+            key={player.track} data-track={player.track} data-role={role} role="button" tabIndex={0} aria-pressed={on} opacity={unsure ? GUESS : 1}
+            aria-label={`Follow ${nameOf(play.players, player.track, player.side)}, ${role === 'unknown' ? 'not sure if on offense' : role}, ${shirts(player.side)}${unsure ? ', position is a guess' : ''}`}
             onClick={select}
             onKeyDown={(e) => {
               if (e.key !== 'Enter' && e.key !== ' ') return
@@ -131,11 +130,16 @@ function Diagram({ play, t, camera, follow, onFollow }: {
             }}
           >
             <circle className="ring" cx={x} cy={y} r="23" />
-            <circle cx={x} cy={y} r={on ? 20 : 17} fill={on ? YELLOW : '#fff'} opacity={on ? 1 : attacks ? 0.9 : 0} />
+            <circle cx={x} cy={y} r={on ? 20 : 17} fill={on ? YELLOW : '#fff'} opacity={on ? 1 : role === 'defense' ? 0 : 0.9} />
             {attacks ? (
               <>
                 <circle cx={x} cy={y} r="14" fill={c} />
                 <text className="num" x={x} y={y + 5} textAnchor="middle" fontSize="14.5" fontWeight="700" fill="#fff">{number}</text>
+              </>
+            ) : role === 'unknown' ? (
+              <>
+                <circle cx={x} cy={y} r="13" fill="#fff" stroke={c} strokeWidth="2" strokeDasharray="4 3" />
+                <text className="num" x={x} y={y + 5} textAnchor="middle" fontSize="14.5" fontWeight="700" fill={c}>{number}</text>
               </>
             ) : (
               <>
@@ -165,23 +169,64 @@ function Diagram({ play, t, camera, follow, onFollow }: {
   )
 }
 
-function Key({ offense }: { offense: Play['offense'] }) {
+const Key = memo(function Key({ offense }: { offense: Play['offense'] }) {
+  const known = roleOf('home', offense) !== 'unknown'
   const defense = offense === 'away' ? 'home' : 'away'
+  const hollow = (side: 'home' | 'away') => <circle cx="25" cy="8" r="6" stroke={colour(side)} strokeDasharray="4 3" />
   const item = (label: string, drawing: React.ReactNode) => (
     <span><svg width="34" height="16" viewBox="0 0 34 16" fill="none" stroke={INK} strokeWidth="2" aria-hidden="true">{drawing}</svg>{label}</span>
   )
   return (
     <div className="key">
-      {item(`Offense, ${shirts(offense)}`, <circle cx="25" cy="8" r="7" fill={colour(offense)} stroke="none" />)}
-      {item(`Defense, ${shirts(defense)}`, <path d="M19 2l12 12M31 2L19 14" stroke={colour(defense)} strokeWidth="3" />)}
+      {known ? (
+        <>
+          {item(`Offense, ${shirts(offense)}`, <circle cx="25" cy="8" r="7" fill={colour(offense)} stroke="none" />)}
+          {item(`Defense, ${shirts(defense)}`, <path d="M19 2l12 12M31 2L19 14" stroke={colour(defense)} strokeWidth="3" />)}
+        </>
+      ) : (
+        <>
+          <span className="unsure">Not sure who's on offense</span>
+          {item('Light shirts', hollow('home'))}
+          {item('Dark shirts', hollow('away'))}
+        </>
+      )}
       {item('Cut', <path d="M0 8h32" />)}
       {item('Dribble', <path d="M0 8l4-5 6 10 6-10 6 10 6-10 4 5" />)}
       {item('Pass', <path d="M0 8h34" strokeDasharray="6 4" />)}
       {item('Shot', <path d="M1 15Q16-10 32 13" stroke={ORANGE} strokeWidth="2.5" />)}
-      {item('Faded is a guess', <circle cx="25" cy="8" r="7" fill={colour(offense)} stroke="none" opacity={GUESS} />)}
+      {item('Faded is a guess', <circle cx="25" cy="8" r="7" fill={known ? colour(offense) : INK} stroke="none" opacity={GUESS} />)}
     </div>
   )
-}
+})
+
+type End = 'both' | 'home' | 'away'
+
+/** Every possession of the game. Kept out of the drawing of each frame: there can be 200 of them. */
+const Strip = memo(function Strip({ all, chosen, end, onOpen }: {
+  all: Possession[]
+  chosen: number
+  end: End
+  onOpen: (possession: Possession) => void
+}) {
+  const strip = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    strip.current?.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [chosen])
+  return (
+    <div className="strip" ref={strip}>
+      {all.map((p, i) => (
+        <button
+          key={p.id} aria-pressed={p.id === chosen} className={end !== 'both' && p.offense !== end ? 'dim' : undefined}
+          style={{ flex: `${Math.max(1, p.end - p.start)} 0 0`, '--c': p.offense === 'away' ? BLUE : p.offense === 'home' ? RED : '#566074' } as React.CSSProperties}
+          aria-label={`Possession at ${clock(p.start)}, ${roleOf('home', p.offense) === 'unknown' ? "not sure who's on offense" : `${shirts(p.offense)} on offense`}`}
+          onClick={() => onOpen(p)}
+        >
+          <span className="num">{i % 3 === 0 || p.id === chosen ? clock(p.start) : ''}</span>
+        </button>
+      ))}
+    </div>
+  )
+})
 
 /** What is not known at this moment, in words. */
 function unsureNow(play: Play, t: number): string {
@@ -224,10 +269,9 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
   const [camera, setCamera] = useState<CameraName>('video')
   const [turns, setTurns] = useState(0) // a new number puts a dragged court back
   const [chosen, setChosen] = useState<number | null>(null)
-  const [end, setEnd] = useState<'both' | 'home' | 'away'>('both')
+  const [end, setEnd] = useState<End>('both')
   const [tags, setTags] = useState(true)
   const [keep, setKeep] = useState(false)
-  const strip = useRef<HTMLDivElement>(null)
 
   const film = useFilm(now.start, now.end, () => {
     const next = keep && all.slice(all.indexOf(now) + 1).find((p) => end === 'both' || p.offense === end)
@@ -236,6 +280,11 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
   })
   const { t, seek } = film
   const open = (p: Possession) => location.replace(`#/replay/${game.id}/${p.id}`)
+  const { video } = film
+  const choose = useCallback((p: Possession) => {
+    video.current?.pause()
+    location.replace(`#/replay/${game.id}/${p.id}`)
+  }, [video, game.id])
 
   // The video goes wherever the chosen possession is, unless it is just running on into it.
   const shown = useRef(t)
@@ -244,7 +293,6 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
     setChosen(null)
     const inside = shown.current >= now.start && shown.current < now.start + 0.25
     if (!inside || film.video.current?.paused) seek(now.start)
-    strip.current?.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [now.id])
 
@@ -326,18 +374,7 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
           <label style={{ marginLeft: 'auto' }}><input type="checkbox" checked={tags} onChange={(e) => setTags(e.target.checked)} /> Numbers on the video</label>
           <label><input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> Keep playing</label>
         </div>
-        <div className="strip" ref={strip}>
-          {all.map((p, i) => (
-            <button
-              key={p.id} aria-pressed={p === now} className={end !== 'both' && p.offense !== end ? 'dim' : undefined}
-              style={{ flex: `${Math.max(1, p.end - p.start)} 0 0`, '--c': p.offense === 'away' ? BLUE : p.offense === 'home' ? RED : '#566074' } as React.CSSProperties}
-              aria-label={`Possession at ${clock(p.start)}, ${p.offense ? `${shirts(p.offense)} on offense` : 'not sure who has the ball'}`}
-              onClick={() => { film.pause(); open(p) }}
-            >
-              <span className="num">{i % 3 === 0 || p === now ? clock(p.start) : ''}</span>
-            </button>
-          ))}
-        </div>
+        <Strip all={all} chosen={now.id} end={end} onOpen={choose} />
       </div>
     </>
   )

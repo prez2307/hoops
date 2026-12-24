@@ -15,6 +15,7 @@ nav a[aria-current=page]{color:var(--ink);font-weight:600;border-bottom-color:va
 .game{margin-left:auto;font-weight:500;max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 main{padding:22px 32px 30px;max-width:1440px;margin:auto}
 h1{font-size:25px;line-height:1.2;margin:0 0 4px;font-weight:600}
+h1:focus:not(:focus-visible){outline:none}
 h2{font-size:17px;margin:0 0 10px;font-weight:600}
 p{margin:0}
 .soft{color:var(--soft)}
@@ -81,6 +82,8 @@ summary{cursor:pointer;color:var(--soft);width:max-content}
 .claim b{display:block}
 .choices{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 18px;padding:0;border:0}
 .choices legend{font-size:17px;font-weight:600;margin-bottom:10px;padding:0}
+.choices .team~button:last-child{grid-column:1;margin-top:6px}
+.choices .team{grid-column:1/-1;font-size:13px;color:var(--soft)}
 .choices button{border:1px solid var(--edge);border-radius:7px;padding:9px;font-weight:600}
 .choices button[aria-pressed=true]{background:var(--red);border-color:var(--red);color:#fff}
 .acts{display:flex;gap:12px;align-items:center}

@@ -33,7 +33,6 @@ test('a player is not drawn before they were first found or after they were lost
   const path = [row(5, 0), row(6, 10)]
   expect(playerAt(path, 4)).toBeNull()
   expect(playerAt(path, 7)).toBeNull()
-  expect(playerAt(path, 4.8)?.x).toBe(0)
   expect(playerAt([], 1)).toBeNull()
 })
 
@@ -46,4 +45,13 @@ test('ball height stays unknown when either side of it is', () => {
   expect(ballAt(ball, 0.5)).toEqual({ x: 5, y: 0, z: null, state: 'pass', holder: null, unsure: true })
   expect(ballAt(ball, 0)).toMatchObject({ z: 4, unsure: false })
   expect(ballAt(ball, 2)).toMatchObject({ holder: 3, z: 6 })
+})
+
+test('just outside the track is a guess', () => {
+  const path = [row(5, 0), row(6, 10)]
+  expect(playerAt(path, 4.8)).toMatchObject({ x: 0, unsure: true })
+  expect(playerAt(path, 6.2)).toMatchObject({ x: 10, unsure: true })
+  expect([5, 6].map((t) => playerAt(path, t)?.unsure)).toEqual([false, false])
+  const ball: BallRow[] = [[1, 0, 0, 4, 'held', 1, true]]
+  expect([0.8, 1, 1.2].map((t) => ballAt(ball, t)?.unsure)).toEqual([true, false, true])
 })

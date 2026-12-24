@@ -177,9 +177,14 @@ try {
     ok('dark shirts on offense are the circles', await run(`return $('[data-track="6"]').getAttribute('aria-label').includes('offense')`))
     ok('unknown ball height: on the floor, hollow, and said', await run(`await press('1.8 s');const r=$('.trans input'),set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(r,2);r.dispatchEvent(new Event('input',{bubbles:true}));await w(400);return !!$('[data-ball=floor]')&&$('.info').textContent.includes('how high the ball is')&&button('1.8 s').textContent.includes('not sure')`))
     await save('check-unknown-height')
-    ok('filter dims the other end', await run(`await press('Light shirts on offense');return $$('.strip .dim').length===1`))
+    ok('filter dims the other end', await run(`await press('Light shirts on offense');return $$('.strip .dim').length===2`))
     ok('no court found: video only, and said', await run(`$$('.strip button')[2].click();await w(700);return $('.board .none').textContent.includes("couldn't find the court")&&!$('#court')&&T[frameNo()]>=10.49&&T[frameNo()]<10.56`))
-    ok('the last frame can be reached although Chrome thinks the file ends 0.5 s sooner', await open('#/replay/1/3').then(helpers).then(() =>
+    ok('unknown offense looks unknown', await run(`$$('.strip button')[3].click();await w(700);const m=$$('#court [data-track]');
+      return m.length===10&&m.every(g=>g.getAttribute('aria-label').includes('not sure if on offense'))&&$$('#court [data-role=unknown]').length===10&&$('.key').textContent.startsWith("Not sure who's on offense")`))
+    await save('check-unknown-offense')
+    ok('the strip of possessions is left alone while playing', await run(`const props=()=>{const b=$('.strip button');return b[Object.keys(b).find(k=>k.startsWith('__reactProps'))]};
+      await press('0.0 s');$('.trans .btn').click();await w(300);const a=props();await w(600);const same=a===props();$('.trans .btn').click();return same`))
+    ok('the last frame can be reached although Chrome thinks the file ends 0.5 s sooner', await open('#/replay/1/4').then(helpers).then(() =>
       run(`const r=$('.trans input'),set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(r,5);r.dispatchEvent(new Event('input',{bubbles:true}));await w(1200);return frameNo()===T.length-1`)))
 
     await open('#/review/1')
@@ -187,9 +192,16 @@ try {
     ok('Review asks a question about the right moment', await run(`return $('h1').textContent==='Who took this shot?'&&$('main .soft').textContent==='1 of 2 plays to check in this game'&&Math.abs(T[frameNo()]-7.25)<.06`))
     ok('players without a number get the same letter on the video and the button', await run(`return !!button('Player A')&&$('[data-tag="4"]').textContent==='A'`))
     await save('check-review')
+    ok('both teams can be chosen, the guessed one first', await run(`const b=$$('.choices')[0].textContent;return b.indexOf('Light shirts')>=0&&b.indexOf('Light shirts')<b.indexOf('Dark shirts')&&!!button('#24')`))
     ok('one click and save goes to the next play', await run(`await press('#23');await press('Make');await press('Save and go');await w(500);return $('h1').textContent==='What happened here?'&&$('nav [aria-current]').textContent==='Review 1'`))
+    ok('keyboard focus goes to the new question', await run(`return document.activeElement===$('h1')`))
     ok('the answer shows in the replay', await run(`const r=await (await fetch('/api/possessions/2/replay')).json();return r.events[0].track===1&&r.events[0].result==='make'&&r.events[0].status==='fixed'`))
-    ok('the last answer empties the list', await run(`await press('None of these');await press('Save');await w(500);return $('h1').textContent==='Nothing to check'`))
+    ok('a play that was replaced meanwhile is looked up again', await run(`const real=window.fetch;let asked=0;
+      window.fetch=(u,o)=>o?.method==='PUT'?Promise.resolve(new Response('{"detail":"Not found."}',{status:404})):(/games\\/1$/.test(u)&&asked++,real(u,o));
+      await press('Save');await w(400);window.fetch=real;return asked>0&&$('main').textContent.includes('worked out again')&&!button('Save').disabled`))
+    ok('the last answer empties the list', await run(`await press('None of these');await press('Save');await w(500);return $('h1').textContent==='Nothing to check'&&document.activeElement===$('h1')`))
+    ok('a video dropped on any page is added', await run(`const d=new DataTransfer;d.items.add(new File([await (await fetch('/api/games/1/video')).blob()],'dropped.mp4',{lastModified:1}));
+      const e=new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:d});$('main').dispatchEvent(e);await w(2500);return e.defaultPrevented&&location.hash==='#/games'&&$('.list').textContent.includes('dropped')`))
 
     await open('#/games')
     await helpers()
@@ -197,7 +209,7 @@ try {
     const input = await send('DOM.querySelector', { nodeId: result.root.nodeId, selector: 'input[type=file]' })
     await send('DOM.setFileInputFiles', { nodeId: input.result.nodeId, files: [join(data, 'source.mp4')] })
     await wait(2500)
-    ok('adding a file is all it takes', await run(`return $$('.list h2').map(h=>h.textContent).join()==='source,Hazen and Lamoille'&&$('.list').textContent.includes('Work on it starts by itself')`))
+    ok('adding a file is all it takes', await run(`return $$('.list h2').map(h=>h.textContent).join()==='source,dropped,Hazen and Lamoille'&&$('.list').textContent.includes('Work on it starts by itself')`))
     await save('check-games')
     const cross = await run(`const f=document.createElement('iframe');return fetch('http://localhost:${port}/api/games').then(()=>'read',()=>'refused')`)
     ok('another address cannot read the games', cross === 'refused')

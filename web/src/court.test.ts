@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import traced from '../../tests/fixtures/hazen_352.json'
 import type { Replay } from './api'
-import { HEIGHT, WIDTH, holds, project, routes, viewOf, type CameraName } from './court'
+import { HEIGHT, WIDTH, holds, project, roleOf, routes, viewOf, type CameraName } from './court'
 
 const distance = (a: number[], b: number[]) => Math.hypot(a[0]! - b[0]!, a[1]! - b[1]!)
 
@@ -86,4 +86,14 @@ test('a one-minute possession is drawn fast enough to stay in time', () => {
   const began = performance.now()
   for (let i = 0; i < 20; i++) routes(above, long, 59 + i / 30, null)
   expect((performance.now() - began) / 20).toBeLessThan(10) // about 3 on a laptop
+})
+
+test('when nobody knows who is on offense, nobody is drawn as offense', () => {
+  expect([roleOf('home', 'home'), roleOf('away', 'home')]).toEqual(['offense', 'defense'])
+  expect([roleOf('home', null), roleOf('away', null), roleOf('home', 'other')]).toEqual(['unknown', 'unknown', 'unknown'])
+  const both = [replay.players[0]!, { ...replay.players[0]!, track: 9, side: 'away' as const }]
+  const styles = (offense: Replay['offense']) =>
+    routes(above, { ...replay, offense, players: both, ball: [] }, 1, null).map((r) => `${r.width} ${r.opacity}`)
+  expect(new Set(styles(null)).size).toBe(1)
+  expect(new Set(styles('home')).size).toBe(2)
 })

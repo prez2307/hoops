@@ -17,7 +17,13 @@ const AGAIN_MS = 5000
 async function read<T>(answer: Response): Promise<T> {
   if (answer.ok) return answer.json()
   const body = await answer.json().catch(() => null)
-  throw new Error(body?.detail ?? 'Something went wrong in the app.')
+  throw new Refused(body?.detail ?? 'Something went wrong in the app.', answer.status)
+}
+
+export class Refused extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
 }
 
 export const videoUrl = (game: number) => `/api/games/${game}/video`

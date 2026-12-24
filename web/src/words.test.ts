@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { PlayEvent, Replay } from './api'
-import { clock, nameOf, say } from './words'
+import { clock, nameOf, say, shirts } from './words'
 
 const player = (track: number, number: string | null, side: 'home' | 'away') => ({ track, number, side, path: [] })
 const players: Replay['players'] = [player(1, '23', 'home'), player(2, null, 'home'), player(3, '12', 'away'), player(4, '12', 'home')]
@@ -30,4 +30,10 @@ test('the same number on both teams is told apart', () => {
 
 test('video time', () => {
   expect([clock(0), clock(65.9), clock(3725)]).toEqual(['0:00', '1:05', '1:02:05'])
+})
+
+test('an unknown team is not called light shirts', () => {
+  expect(shirts(null)).toBe('team not known')
+  expect(nameOf(players, null, null)).toBe('a player')
+  expect(nameOf(players, null, 'other')).toBe('a player')
 })

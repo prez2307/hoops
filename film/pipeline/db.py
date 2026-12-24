@@ -6,7 +6,7 @@ Positions and ball paths are files in the store, not rows.
 import datetime
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from alembic import command
 from alembic.config import Config
@@ -22,6 +22,8 @@ from sqlalchemy import (
 )
 from sqlalchemy import event as sa_event
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+
+from film.domain import types as domain
 
 MIGRATIONS = Path(__file__).parent / "migrations"
 MATCH_S = 1.5  # how far apart in time a rerun's event may be and still be the one that was fixed
@@ -187,6 +189,32 @@ def fix_event(session: Session, event: Event, field: str, value: Any) -> None:
             snapshot={name: getattr(event, name) for name in (*FIXABLE, "confidence")},
         )
     )
+
+
+def load_events(session: Session, game_id: int) -> list[domain.Event]:
+    """A game's events in time order, for possessions, replays and stats.
+
+    Leaves out type "none", the owner's answer that nothing happened there. The row itself has to
+    stay, or the event would come back the next time the events step runs.
+    """
+    rows = select(Event).where(Event.game_id == game_id, Event.type != "none")
+    return [
+        domain.Event(
+            id=e.id,
+            t=e.t,
+            type=cast(domain.EventType, e.type),
+            side=cast(domain.Side, e.side or "other"),
+            track=e.track,
+            result=cast(domain.EventResult | None, e.result),
+            value=e.value,
+            x=e.x,
+            y=e.y,
+            to_track=e.to_track,
+            confidence=e.confidence or 0.0,
+            status=cast(domain.EventStatus, e.status),
+        )
+        for e in session.scalars(rows.order_by(Event.t, Event.id))
+    ]
 
 
 def save_events(

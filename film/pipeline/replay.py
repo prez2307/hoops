@@ -1,6 +1,6 @@
 """What the browser needs to draw one possession, and the files the pipeline leaves for it.
 
-Imports only the domain, so the pipeline's last step can use it without pulling in the web app.
+The pipeline's last step saves these and the web app reads them.
 """
 
 from bisect import bisect_left, bisect_right
@@ -35,6 +35,10 @@ def browser_key(game_id: int) -> str:
 def replay_key(game_id: int, possession_id: int) -> str:
     """One possession's to_replay(...).model_dump_json()."""
     return f"games/{game_id}/replays/{possession_id}.json"
+
+
+SURE_FT = 3.0  # a ball that may be further off than this is a guess
+MOST_FT = 999.0  # stands for any larger or unknown error: JSON has no infinity
 
 
 class ReplayPlayer(BaseModel):
@@ -73,6 +77,10 @@ class Replay(BaseModel):
     events: list[ReplayEvent]
 
 
+def _error(feet: float) -> float:
+    return round(feet, 2) if feet < MOST_FT else MOST_FT  # not a number ends up here too
+
+
 def _within[T](
     points: Sequence[T], time: Callable[[T], float], start: float, end: float
 ) -> list[T]:
@@ -103,7 +111,7 @@ def to_replay(
                     round(p.t, 4),
                     round(p.x, 2),
                     round(p.y, 2),
-                    round(p.err_ft, 2),
+                    _error(p.err_ft),
                     p.seen,
                     None if p.img is None else round(p.img[0], 1),
                     None if p.img is None else round(p.img[1], 1),
@@ -127,7 +135,7 @@ def to_replay(
                 None if b.z is None else round(b.z, 2),
                 b.state,
                 b.holder,
-                b.seen,
+                b.seen and b.err_ft <= SURE_FT,  # the row has no place for the error itself
             )
             for b in _within(ball, lambda b: b.t, start, end)
         ],

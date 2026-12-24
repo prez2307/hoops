@@ -30,7 +30,24 @@ export function useUploads(onAdded: () => void) {
     addEventListener('beforeunload', warn)
     return () => removeEventListener('beforeunload', warn)
   }, [busy])
-  return { uploads, add, remove: (id: number) => setUploads((all) => all.filter((u) => u.id !== id)) }
+  const [over, setOver] = useState(false)
+  const latest = useRef(add)
+  latest.current = add
+  useEffect(() => {
+    // Every page takes a dropped file: otherwise the browser would open the video and leave the app.
+    const drag = (e: DragEvent) => {
+      e.preventDefault()
+      setOver(e.type === 'dragover')
+      const files = e.type === 'drop' ? [...(e.dataTransfer?.files ?? [])] : []
+      if (!files.length) return
+      latest.current(files)
+      location.hash = '#/games'
+    }
+    const names = ['dragover', 'dragleave', 'drop'] as const
+    for (const name of names) addEventListener(name, drag)
+    return () => names.forEach((name) => removeEventListener(name, drag))
+  }, [])
+  return { uploads, add, over, remove: (id: number) => setUploads((all) => all.filter((u) => u.id !== id)) }
 }
 
 function status(game: Game): string {
@@ -43,21 +60,7 @@ function status(game: Game): string {
 }
 
 export function Games({ games, error, uploads }: { games?: Game[]; error?: string; uploads: ReturnType<typeof useUploads> }) {
-  const [over, setOver] = useState(false)
-  const { add } = uploads
-  const latest = useRef(add)
-  latest.current = add
-  useEffect(() => {
-    // The whole page takes the file: missing the box would make the browser open the video instead.
-    const drag = (e: DragEvent) => {
-      e.preventDefault()
-      setOver(e.type === 'dragover')
-      if (e.type === 'drop') latest.current(e.dataTransfer?.files ?? [])
-    }
-    const names = ['dragover', 'dragleave', 'drop'] as const
-    for (const name of names) addEventListener(name, drag)
-    return () => names.forEach((name) => removeEventListener(name, drag))
-  }, [])
+  const { add, over } = uploads
   return (
     <>
       <h1>Games</h1>

@@ -15,6 +15,12 @@ const RIM_Z = 10
 
 export const colour = (side: string | null) => (side === 'away' ? BLUE : RED)
 
+/** Both teams are unknown when nobody knows who has the ball. */
+export function roleOf(side: string, offense: string | null): 'offense' | 'defense' | 'unknown' {
+  if (offense !== 'home' && offense !== 'away') return 'unknown'
+  return side === offense ? 'offense' : 'defense'
+}
+
 export type CameraName = 'video' | 'above' | 'basket' | 'sideline'
 export type View = { x: number; y: number; yaw: number; pitch: number; scale: number; cy: number }
 type Point = readonly [x: number, y: number, z?: number]
@@ -170,7 +176,7 @@ export function routes(view: View, replay: Replay, t: number, follow: number | n
     if (!last) continue
     const now = Math.min(t, player.path.at(-1)![0]) // the line always reaches the mark
     if (last[0] < now) past.push([now, ...at(player.path, now), last[3], last[4], null, null])
-    const offense = player.side === (replay.offense ?? 'home')
+    const offense = roleOf(player.side, replay.offense) === 'offense'
     const on = follow === player.track
     const base = follow !== null && !on ? 0.12 : offense || on ? 0.85 : 0.45
     const parts = runs(past, (a, b) => {

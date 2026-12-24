@@ -4,13 +4,14 @@ import type { Game, PlayEvent, Replay } from './api'
 type Side = Replay['offense']
 
 // The lighter shirts are "home" in the data, whoever is really at home, so say what is visible.
-export const shirts = (side: Side) => (side === 'away' ? 'dark shirts' : 'light shirts')
+export const shirts = (side: Side) => (side === 'away' ? 'dark shirts' : side === 'home' ? 'light shirts' : 'team not known')
 export const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
 export function nameOf(players: Replay['players'], track: number | null, side: Side): string {
   const player = players.find((p) => p.track === track)
-  const team = (player?.side ?? side) === 'away' ? 'dark' : 'light'
-  if (!player?.number) return side || player ? `a ${team}-shirt player` : 'a player'
+  const on = player?.side ?? side
+  const team = on === 'away' ? 'dark' : 'light'
+  if (!player?.number) return on === 'home' || on === 'away' ? `a ${team}-shirt player` : 'a player'
   const twice = players.some((p) => p.number === player.number && p.side !== player.side)
   return twice ? `${upper(team)} #${player.number}` : `#${player.number}`
 }

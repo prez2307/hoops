@@ -9,7 +9,7 @@ type Row = readonly [t: number, x: number, y: number, ...rest: unknown[]]
 
 const SURE_FT = 3 // a position further off than this is shown as a guess
 const HOLE_S = 1 // so is anything between two points this far apart
-const EDGE_S = 0.5 // nobody is drawn longer than this before their first or after their last point
+const EDGE_S = 0.5 // drawn as a guess this long before the first and after the last point, then not at all
 
 const mix = (a: number, b: number, u: number) => a + (b - a) * u
 /** Unknown on either side is unknown between them. */
@@ -38,6 +38,8 @@ export const at = (path: readonly Row[], t: number) => between(around(path, t))
 const covers = (path: readonly Row[], t: number) =>
   path.length > 0 && t >= path[0]![0] - EDGE_S && t <= path.at(-1)![0] + EDGE_S
 
+const outside = (path: readonly Row[], t: number) => t < path[0]![0] || t > path.at(-1)![0]
+
 export const guessed = (row: PathRow) => !row[4] || row[3] > SURE_FT
 export const hole = (a: Row, b: Row) => b[0] - a[0] > HOLE_S
 
@@ -50,7 +52,7 @@ export function playerAt(path: readonly PathRow[], t: number) {
   const across = known(a[5], b[5], u)
   const down = known(a[6], b[6], u)
   const img: [number, number] | null = lost || across === null || down === null ? null : [across, down]
-  return { x, y, unsure: lost || guessed(u < 0.5 ? a : b), img }
+  return { x, y, unsure: lost || outside(path, t) || guessed(u < 0.5 ? a : b), img }
 }
 
 export function ballAt(path: readonly BallRow[], t: number) {
@@ -59,7 +61,7 @@ export function ballAt(path: readonly BallRow[], t: number) {
   const [a, b, u] = spot
   const [x, y] = between(spot)
   const z = known(a[3], b[3], u)
-  return { x, y, z, state: a[4], holder: a[5], unsure: !a[6] || z === null || (u > 0 && hole(a, b)) }
+  return { x, y, z, state: a[4], holder: a[5], unsure: !a[6] || z === null || outside(path, t) || (u > 0 && hole(a, b)) }
 }
 
 // Frame times are rounded, so aim just inside a frame and never just before it.
