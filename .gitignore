@@ -1,0 +1,9 @@
+data/
+models/
+*.mp4
+*.webm
+.superpowers/
+.venv/
+node_modules/
+__pycache__/
+.DS_Store
