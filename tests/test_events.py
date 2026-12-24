@@ -466,3 +466,53 @@ def test_a_clean_airball_stays_sure() -> None:
     ball = Ball(stand(FLOOR)).hold(1, 1).fly((6, 25, 9), "shot", 1.0).hold(3, 1)
     shot = shot_of(run(ball))
     assert (shot.result, doubtful(shot)) == ("miss", None)
+
+
+def test_a_handoff_then_quick_shot_is_doubtful() -> None:
+    ball = Ball(stand({1: (15, 15), 2: (16, 15)})).hold(1, 1).hold(2, 0.1).shoot(LEFT, make=True)
+    assert unsure(shot_of(run(ball)))
+
+
+def test_a_teammates_tip_just_after_release_is_doubtful() -> None:
+    ball = Ball(stand({1: (8, 25), 2: (7, 27)})).hold(1, 1)
+    ball.add(7.5, 25.5, 8, "shot", None)
+    ball.add(7, 27, 9, "held", 2)
+    ball.fly((5.25, 25, 11), "shot", 0.5).fly((5.25, 25, 8), "shot", 0.2)
+    assert unsure(shot_of(run(ball)))
+
+
+def test_a_turnover_logged_late_still_repeats_the_steal() -> None:
+    events = [
+        ev(1, "pass", "away", i=1),
+        ev(5, "steal", i=2),
+        ev(5.6, "pass", i=3),
+        ev(6, "turnover", "away", i=4),
+        ev(9, result="make", value=2, i=5),
+    ]
+    result = possessions(events, {}, [])
+    assert [(p.offense, p.result, p.event_ids) for p in result] == [
+        ("away", "turnover", [1, 4]),
+        ("home", "make", [2, 3, 5]),
+    ]
+
+
+def test_a_turnover_long_after_a_steal_is_a_new_one() -> None:
+    events = [ev(1, "pass", "away", i=1), ev(5, "steal", i=2), ev(30, "turnover", "away", i=3)]
+    result = possessions(events, {}, [])
+    assert [(p.offense, p.event_ids) for p in result] == [
+        ("away", [1]),
+        ("home", [2]),
+        ("away", [3]),
+    ]
+
+
+def test_a_possession_does_not_end_before_its_own_events() -> None:
+    ball = Ball(stand(FLOOR)).hold(1, 25)
+    events = [
+        ev(1, result="miss", i=1),
+        ev(3, "rebound", i=2),
+        ev(10, "pass", i=3),
+        ev(20, "turnover", "away", i=4),
+    ]
+    first = possessions(events, ball.people, ball.points)[0]
+    assert (first.offense, first.end) == ("home", 20)

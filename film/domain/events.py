@@ -458,15 +458,16 @@ class _Play:
     def _touched(self, shooter: _Hold, runs: list[_Hold], until: int) -> bool:
         """Did someone else get a hand on it between the shooter's hold and the deciding moment?
 
-        A brush straight out of the shooter's hands, with no flight before it, is a defender
-        contesting the release and does not count.
+        An opponent's brush straight out of the shooter's hands, with no flight before it, is a
+        defender contesting the release and does not count.
         """
         return any(
             r.track != shooter.track
             and shooter.last < r.first < until
             and not (
-                r.seconds < _HOLD_S - 1e-6
-                and (r.first - shooter.last - 1) * self.step < _HOLD_S - 1e-6
+                r.side != shooter.side
+                and r.first == shooter.last + 1
+                and r.seconds < _HOLD_S - 1e-6
             )
             for r in runs
         )
