@@ -3,6 +3,7 @@
 import importlib
 import json
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -264,6 +265,83 @@ def test_export_is_refused_when_onnx_disagrees_with_torch(export_onnx: ModuleTyp
             export_onnx.compare("pose.onnx", torch_side, onnx_side)
     with pytest.raises(SystemExit, match="pose.onnx differs"):
         export_onnx.compare("pose.onnx", broken, torch_side)
+
+
+def test_half_precision_may_differ_by_more_but_not_by_much(export_onnx: ModuleType) -> None:
+    boxes = np.array([[[0.2, 0.2, 0.1, 0.1], [0.7, 0.7, 0.1, 0.1]]], np.float32)
+    logits = np.array([[[2.0, -9.0], [-9.0, -3.0]]], np.float32)  # the second is below any floor
+    torch_side = [boxes, logits]
+    loose, floor = export_onnx.HALF_TOLERANCE, export_onnx.HALF_FLOOR
+
+    def moved(logit: float) -> list[Any]:
+        other = [boxes, logits.copy()]
+        other[1][0, 0, 0] = logit
+        return other
+
+    close = moved(1.75)  # 0.88 -> 0.85, as seen on the PC
+    with pytest.raises(SystemExit, match="people differs"):
+        export_onnx.compare("people", torch_side, close)
+    export_onnx.compare("people", torch_side, close, loose, floor)
+    for bad in (moved(0.5), moved(np.nan)):
+        with pytest.raises(SystemExit, match="people differs"):
+            export_onnx.compare("people", torch_side, bad, loose, floor)
+
+    # A query the app would never read may land anywhere, unless nothing at all is sure.
+    lost = [boxes.copy(), logits]
+    lost[0][0, 1] = 0.4
+    export_onnx.compare("people", torch_side, lost, loose, floor)
+    unsure = [boxes, np.full_like(logits, -5.0)]
+    with pytest.raises(SystemExit, match="people differs"):
+        export_onnx.compare("people", unsure, [boxes + 0.2, unsure[1]], loose, floor)
+
+
+@pytest.mark.parametrize("half_passes", [True, False])
+def test_only_a_checked_half_precision_model_gets_the_apps_name(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, half_passes: bool
+) -> None:
+    final = tmp_path / "people.onnx"
+    final.write_text("full precision, from an earlier run")
+    full = tmp_path / "work" / "full.onnx"
+    full.parent.mkdir()
+    full.write_text("full")
+    checked: list[tuple[str, float]] = []
+
+    def check(path: Path, name: str, *rest: Any, tolerance: float, **more: Any) -> None:
+        assert not final.exists()
+        checked.append((path.read_text(), tolerance))
+        if path.read_text() == "half" and not half_passes:
+            raise SystemExit("differs")
+
+    def convert(model: str, **options: Any) -> str:
+        assert model == "full"
+        assert options == {"keep_io_types": True, "op_block_list": ["GridSample", "TopK", "Resize"]}
+        return "half"
+
+    def label(path: Path, classes: dict[int, str]) -> None:
+        path.write_text(f"{path.read_text()} {classes}")
+
+    onnx = SimpleNamespace(
+        load=lambda path: Path(path).read_text(),
+        save=lambda model, path: Path(path).write_text(model),
+    )
+    monkeypatch.setitem(sys.modules, "onnx", onnx)
+    float16 = SimpleNamespace(convert_float_to_float16=convert)
+    monkeypatch.setitem(sys.modules, "onnxruntime.transformers.float16", float16)
+    monkeypatch.setattr(export_onnx, "MODELS", tmp_path)
+    monkeypatch.setattr(export_onnx, "check", check)
+    monkeypatch.setattr(export_onnx, "label", label)
+
+    def finish() -> None:
+        export_onnx.finish(full, "people.onnx", [], None, {0: "ball"})
+
+    if half_passes:
+        finish()
+        assert final.read_text() == "half {0: 'ball'}"
+    else:
+        with pytest.raises(SystemExit):
+            finish()
+        assert not final.exists()
+    assert checked == [("full", export_onnx.TOLERANCE), ("half", export_onnx.HALF_TOLERANCE)]
 
 
 @pytest.mark.parametrize("name", ["Ball", "referee", "player"])

@@ -3,8 +3,9 @@
     uv run --extra export python tools/export_onnx.py
 
 The people model is a transformers folder (as ClutchMetrics saved it), the other two are rfdetr
-checkpoints. Each export is run once on a picture beside the torch model and refused if the two
-disagree. Each file gets a fixed batch of 1 and a `film.classes` entry (output column -> kind) that
+checkpoints. Each export is run once on a picture beside the torch model, then turned into half
+precision (about a third faster on the PC's graphics) and run again; it is refused if either
+disagrees with torch. Each file gets a fixed batch of 1 and a `film.classes` entry (output column -> kind) that
 film/vision/detect.py reads. All three take "input" and give "dets" (boxes) and "labels"
 (logits); the pose model also gives "keypoints".
 
@@ -28,6 +29,12 @@ FIVE_NAMES = ["ball", "number", "player", "referee", "rim"]
 OPSET = 17
 PICTURE = ROOT / "mockups" / "layup.jpg"  # any basketball picture will do
 TOLERANCE = 1e-3  # of a score, or of a coordinate as a share of the picture
+# Half precision on the PC moved the top scores by up to about 0.03: that, with some margin.
+HALF_TOLERANCE = 0.05
+# Half precision is only held to the queries the app reads (detect.py's lowest floor): among the
+# unsure ones, a different proposal can be picked.
+HALF_FLOOR = 0.15
+KEEP_FULL = ["GridSample", "TopK", "Resize"]  # operators left in full precision
 
 
 def blob(height: int, width: int) -> Any:
@@ -40,9 +47,16 @@ def blob(height: int, width: int) -> Any:
     return image / np.array((0.229, 0.224, 0.225), np.float32).reshape(1, 3, 1, 1)
 
 
-def compare(name: str, torch_side: list[Any], onnx_side: list[Any]) -> None:
-    """Stop unless the 20 surest torch queries are all in the ONNX output: boxes, scores and,
-    for the pose model, keypoints. Matched by box, since near-equal queries may swap places."""
+def compare(
+    name: str,
+    torch_side: list[Any],
+    onnx_side: list[Any],
+    tolerance: float = TOLERANCE,
+    floor: float = 0.0,
+) -> None:
+    """Stop unless the 20 surest torch queries (those scoring `floor` or more, and always the
+    surest) are all in the ONNX output: boxes, scores and, for the pose model, keypoints.
+    Matched by box, since near-equal queries may swap places."""
 
     def decoded(outputs: list[Any]) -> list[Any]:
         boxes, logits, *keypoints = (np.asarray(o, np.float64)[0] for o in outputs)
@@ -54,20 +68,36 @@ def compare(name: str, torch_side: list[Any], onnx_side: list[Any]) -> None:
 
     expected, got = decoded(torch_side), decoded(onnx_side)
     gaps: list[Any] = []
-    for query in np.argsort(-expected[1].max(1))[:20]:
+    best = expected[1].max(1)
+    surest = np.argsort(-best)[:20]
+    for query in [q for i, q in enumerate(surest) if i == 0 or best[q] >= floor]:
         match = np.abs(got[0] - expected[0][query]).max(1).argmin()
         gaps += (np.abs(g[match] - e[query]).max() for e, g in zip(expected, got, strict=True))
     worst = float(np.max(gaps))  # unlike max(), passes a NaN on
     finite = all(np.isfinite(g).all() for g in got)  # also the queries nothing was matched to
-    if not (finite and worst <= TOLERANCE):
+    if not (finite and worst <= tolerance):
         raise SystemExit(f"{name} differs from the torch model by {worst:.4f}")
     print(f"{name}: matches torch within {worst:.2g}")
 
 
-def check(path: Path, torch_side: list[Any], image: Any) -> None:
-    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+def check(
+    path: Path,
+    name: str,
+    torch_side: list[Any],
+    image: Any,
+    providers: tuple[str, ...] = ("CPUExecutionProvider",),
+    tolerance: float = TOLERANCE,
+    floor: float = 0.0,
+) -> None:
+    options = ort.SessionOptions()  # as detect.py sets them, for DirectML
+    options.enable_mem_pattern = False
+    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    installed = ort.get_available_providers()
+    session = ort.InferenceSession(
+        str(path), options, providers=[p for p in providers if p in installed]
+    )
     names = ["dets", "labels", "keypoints"][: len(torch_side)]
-    compare(path.name, torch_side, session.run(names, {"input": image}))
+    compare(name, torch_side, session.run(names, {"input": image}), tolerance, floor)
 
 
 def label(path: Path, classes: dict[int, str]) -> None:
@@ -76,8 +106,36 @@ def label(path: Path, classes: dict[int, str]) -> None:
     model = onnx.load(str(path))
     onnx.helper.set_model_props(model, {"film.classes": json.dumps(classes)})
     onnx.save(model, str(path))
-    shape = [d.dim_value for d in model.graph.input[0].type.tensor_type.shape.dim]
-    print(f"{path.name}: input {shape}, classes {classes}")
+
+
+def finish(
+    full: Path, name: str, torch_side: list[Any], image: Any, classes: dict[int, str]
+) -> None:
+    """Check the full-precision export, halve it, check that, and only then put it in models/."""
+    import onnx
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    # An earlier run's file must not outlive a failed one: it may be full precision.
+    (MODELS / name).unlink(missing_ok=True)
+    check(full, name, torch_side, image, tolerance=TOLERANCE)
+    half = full.with_name("half.onnx")
+    model = convert_float_to_float16(
+        onnx.load(str(full)), keep_io_types=True, op_block_list=KEEP_FULL
+    )
+    onnx.save(model, str(half))
+    # Where the app runs it: DirectML is where half precision is known to work.
+    check(
+        half,
+        f"{name} in half precision",
+        torch_side,
+        image,
+        providers=("DmlExecutionProvider", "CPUExecutionProvider"),
+        tolerance=HALF_TOLERANCE,
+        floor=HALF_FLOOR,
+    )
+    label(half, classes)
+    half.replace(MODELS / name)
+    print(f"wrote {name}, classes {classes}")
 
 
 def people_classes(id2label: dict[Any, str]) -> dict[int, str]:
@@ -127,20 +185,21 @@ def export_people() -> None:
         table = embeddings.interpolate_pos_encoding(tokens, height, width)
     embeddings.interpolate_pos_encoding = lambda *_: table
 
-    path = MODELS / "people.onnx"
-    with torch.no_grad():
-        torch.onnx.export(
-            Outputs().eval(),
-            # Not the picture it is checked on: anything the trace froze from it would pass.
-            (torch.zeros(1, 3, height, width),),
-            str(path),
-            input_names=["input"],
-            output_names=["dets", "labels"],
-            opset_version=OPSET,
-            dynamo=False,  # as rfdetr does: the new exporter needs onnxscript
-        )
-    check(path, reference, image)
-    label(path, classes)
+    # Inside models/, so the last move never crosses drives.
+    with tempfile.TemporaryDirectory(dir=MODELS) as work:
+        path = Path(work) / "full.onnx"
+        with torch.no_grad():
+            torch.onnx.export(
+                Outputs().eval(),
+                # Not the picture it is checked on: anything the trace froze from it would pass.
+                (torch.zeros(1, 3, height, width),),
+                str(path),
+                input_names=["input"],
+                output_names=["dets", "labels"],
+                opset_version=OPSET,
+                dynamo=False,  # as rfdetr does: the new exporter needs onnxscript
+            )
+        finish(path, "people.onnx", reference, image, classes)
 
 
 def export_details() -> None:
@@ -150,7 +209,7 @@ def export_details() -> None:
     names = model.model.class_names  # None when the checkpoint does not carry them
     if names and [n.lower() for n in names] != FIVE_NAMES:
         raise SystemExit(f"{DETAILS} has classes {names}, expected {FIVE_NAMES}")
-    label(export_rfdetr(model, 384, "details.onnx"), dict(enumerate(FIVE_NAMES)))
+    export_rfdetr(model, 384, "details.onnx", dict(enumerate(FIVE_NAMES)))
 
 
 def export_pose() -> None:
@@ -163,31 +222,30 @@ def export_pose() -> None:
     column = next(i for i, count in enumerate(schema) if count)
     if max(schema) != 17:
         raise SystemExit(f"{POSE} has keypoint schema {schema}, expected 17 for a person")
-    label(export_rfdetr(model, 576, "pose.onnx"), {column: "person"})
+    export_rfdetr(model, 576, "pose.onnx", {column: "person"})
 
 
-def export_rfdetr(model: Any, size: int, name: str) -> Path:
+def export_rfdetr(model: Any, size: int, name: str, classes: dict[int, str]) -> None:
     import torch
 
-    # Inside models/, so the move below never crosses drives.
-    with tempfile.TemporaryDirectory(dir=MODELS) as folder:
+    # Inside models/, so the last move never crosses drives.
+    with tempfile.TemporaryDirectory(dir=MODELS) as work:
         written = model.export(
             format="onnx",
-            output_dir=folder,
+            output_dir=work,
             shape=(size, size),
             batch_size=1,
             opset_version=OPSET,
             verbose=False,  # or it prints the whole graph
         )
-        path = Path(written).replace(MODELS / name)
-    # export() works on a copy, so this is still the model as loaded.
-    image = blob(size, size)
-    network = model.model.model.cpu().eval()
-    with torch.no_grad():
-        out = network(torch.from_numpy(image))
-    keys = ("pred_boxes", "pred_logits", "pred_keypoints")
-    check(path, [out[key].numpy() for key in keys if key in out], image)
-    return path
+        # export() works on a copy, so this is still the model as loaded.
+        image = blob(size, size)
+        network = model.model.model.cpu().eval()
+        with torch.no_grad():
+            out = network(torch.from_numpy(image))
+        keys = ("pred_boxes", "pred_logits", "pred_keypoints")
+        reference = [out[key].numpy() for key in keys if key in out]
+        finish(Path(written), name, reference, image, classes)
 
 
 if __name__ == "__main__":
