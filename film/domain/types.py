@@ -94,3 +94,4 @@ class Anchor:
     t: float
     players: list[AnchorPoint]
     ball: tuple[float, float] | None
+    holder: str | None = None  # id of the player with the ball; None when loose or unclear
