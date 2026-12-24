@@ -311,6 +311,7 @@ def test_sessions_are_set_up_for_directml(monkeypatch: pytest.MonkeyPatch) -> No
     assert path == "people.onnx" and kwargs == {"providers": detect.providers()}
     assert options.enable_mem_pattern is False
     assert options.execution_mode == detect.ort.ExecutionMode.ORT_SEQUENTIAL
+    assert options.log_severity_level == 3  # errors only
 
 
 @pytest.fixture
@@ -427,21 +428,64 @@ def test_half_precision_noise_is_accepted_and_each_gap_is_printed(
     assert "box 0.002, keypoint 0.003, score 0.029" in out
 
 
-@pytest.mark.parametrize("half_passes", [True, False])
-def test_only_a_checked_half_precision_model_gets_the_apps_name(
-    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, half_passes: bool
+def test_export_checks_log_errors_only_and_return_the_gaps(
+    export_onnx: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    final = tmp_path / "people.onnx"
+    made: list[Any] = []
+
+    def session(path: str, options: Any, providers: list[str]) -> SimpleNamespace:
+        made.append(options)
+        return SimpleNamespace(run=lambda *_: ball_and_player())
+
+    monkeypatch.setattr(export_onnx.ort, "InferenceSession", session)
+    gaps = export_onnx.check(Path("pose.onnx"), "pose.onnx", ball_and_player(), None)
+    assert gaps == "box 0, keypoint 0, score 0"
+    assert made[0].log_severity_level == 3
+
+
+def test_the_export_ends_with_one_summary(
+    export_onnx: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(export_onnx, "MODELS", tmp_path)
+    monkeypatch.setattr(export_onnx.fetch_models, "main", lambda: None)
+    for name in ("people", "details", "pose"):
+
+        def export(name: str = name) -> str:
+            print("noise")
+            return f"{name}.onnx: gaps"
+
+        monkeypatch.setattr(export_onnx, f"export_{name}", export)
+    export_onnx.main()
+    summary = "people.onnx: gaps\ndetails.onnx: gaps\npose.onnx: gaps\n"
+    assert capsys.readouterr().out.endswith(summary)
+
+
+@pytest.mark.parametrize(
+    "name, half_passes",
+    [("people.onnx", True), ("people.onnx", False), ("details.onnx", False), ("pose.onnx", False)],
+)
+def test_only_a_checked_model_gets_the_apps_name_and_pose_stays_full(
+    export_onnx: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    name: str,
+    half_passes: bool,
+) -> None:
+    final = tmp_path / name
     full = tmp_path / "work" / "full.onnx"
     full.parent.mkdir()
     full.write_text("full")
     checked: list[tuple[str, float]] = []
 
-    def check(path: Path, name: str, *rest: Any, tolerance: float, **more: Any) -> None:
+    def check(path: Path, name: str, *rest: Any, tolerance: float, **more: Any) -> str:
         assert not final.exists()
         checked.append((path.read_text(), tolerance))
         if path.read_text() == "half" and not half_passes:
             raise SystemExit("differs")
+        return f"gaps of {path.read_text()}"
 
     def convert(model: str, **options: Any) -> str:
         assert model == "full"
@@ -462,17 +506,23 @@ def test_only_a_checked_half_precision_model_gets_the_apps_name(
     monkeypatch.setattr(export_onnx, "check", check)
     monkeypatch.setattr(export_onnx, "label", label)
 
-    def finish() -> None:
-        export_onnx.finish(full, "people.onnx", [], None, {0: "ball"})
+    def finish() -> str:
+        return str(export_onnx.finish(full, name, [], None, {0: "ball"}))
 
-    if half_passes:
-        finish()
+    both = [("full", export_onnx.TOLERANCE), ("half", export_onnx.HALF_TOLERANCE)]
+    if name == "pose.onnx":
+        assert finish() == "pose.onnx: full precision, gaps of full"
+        assert final.read_text() == "full {0: 'ball'}"
+        assert checked == both[:1]
+    elif half_passes:
+        assert finish() == f"{name}: half precision, gaps of half"
         assert final.read_text() == "half {0: 'ball'}"
+        assert checked == both
     else:
         with pytest.raises(SystemExit):
             finish()
         assert not final.exists()
-    assert checked == [("full", export_onnx.TOLERANCE), ("half", export_onnx.HALF_TOLERANCE)]
+        assert checked == both
 
 
 def test_no_earlier_model_outlives_a_run_that_fails_early(
@@ -501,11 +551,14 @@ def test_an_unexpected_people_class_stops_the_export(export_onnx: ModuleType) ->
         export_onnx.people_classes({0: "ball", 1: "player-dribble"})
 
 
-def test_the_lock_pins_what_hugging_face_publishes() -> None:
+def test_the_lock_pins_every_file() -> None:
     lock = json.loads((Path(__file__).parents[1] / "models.lock.json").read_text())
     assert sorted(lock) == [
+        "rf-detr-keypoint-preview-xlarge.pth",
         "rfdetr_5class/checkpoint_best_total.pth",
+        "rfdetr_basketball_v2/best/config.json",
         "rfdetr_basketball_v2/best/model.safetensors",
+        "rfdetr_basketball_v2/best/preprocessor_config.json",
     ]
     assert all(re.fullmatch("[0-9a-f]{64}", sha) for sha in lock.values())
 
