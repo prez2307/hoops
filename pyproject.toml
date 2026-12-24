@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Only for tools/export_onnx.py on the Windows PC. Never installed on the Mac.
-export = ["rfdetr", "onnx", "huggingface-hub"]
+export = ["rfdetr", "onnx", "huggingface-hub", "transformers==5.19.0"]
 
 [dependency-groups]
 dev = ["pytest", "mypy", "ruff", "httpx", "scipy-stubs"]
