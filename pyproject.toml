@@ -1,0 +1,49 @@
+[project]
+name = "film"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "av",
+    "opencv-python-headless",
+    "numpy",
+    "scipy",
+    "sqlalchemy",
+    "alembic",
+    "fastapi",
+    "uvicorn",
+    "pydantic",
+    "onnxruntime-directml; sys_platform == 'win32'",
+    "onnxruntime; sys_platform != 'win32'",
+]
+
+[project.optional-dependencies]
+# Only for tools/export_onnx.py on the Windows PC. Never installed on the Mac.
+export = ["rfdetr", "onnx", "huggingface-hub"]
+
+[dependency-groups]
+dev = ["pytest", "mypy", "ruff", "httpx", "scipy-stubs"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["docs"]  # the plan has code blocks that are not ours to reformat
+
+[tool.mypy]
+strict = true
+plugins = ["pydantic.mypy"]
+warn_unused_configs = false
+
+# cv2, av, numpy, sqlalchemy, alembic, fastapi, uvicorn and pydantic ship their own types,
+# and scipy gets them from scipy-stubs. These ship none, or (export extra) are not installed.
+[[tool.mypy.overrides]]
+module = [
+    "onnxruntime.*",
+    "rfdetr.*",
+    "onnx.*",
+    "huggingface_hub.*",
+    "torch.*",
+]
+ignore_missing_imports = true
