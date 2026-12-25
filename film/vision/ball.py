@@ -41,6 +41,7 @@ FLIGHT_S = 3.0  # nothing thrown indoors flies longer
 DOUBT_S = 0.5  # around an Astra mark that no path can reach
 
 PASS_SPEED = 30.0  # feet a second an ordinary pass covers
+TOP_SPEED = 60.0  # feet a second that no ball gets to or from the hands faster than
 NEAR_RIM = 6.0  # a throw coming down this close to a rim is a shot
 BREAK_COST = 20.0  # how much better two arcs must fit than one
 MAX_MISS = 9.0  # a find this many squared errors off counts no more: it may be a false one
@@ -586,7 +587,15 @@ class _Finder:
         first, last = float(self.t[rows[0]]), float(self.t[rows[-1]])
         start = self.hands(a, i) if a and rows[0] == i else None
         end = self.hands(b, j) if b and rows[-1] == j else None
-        broken = self.breaks(rows)
+
+        def near(t: float, c: Contact | None) -> bool:
+            return c is None or all(
+                math.dist(c.xyz, h.xyz) <= TOP_SPEED * abs(t - u) + 2 * HOLD_REACH
+                for u, h in ((first, start), (last, end))
+                if h
+            )
+
+        broken = [(t, c if near(t, c) else None) for t, c in self.breaks(rows)]
         nodes = [(first, start), *broken, (last, end)]
         if a:
             self.near_flight(a, first, nodes[1], -1)

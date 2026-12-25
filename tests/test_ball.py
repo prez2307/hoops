@@ -539,6 +539,17 @@ def test_a_perimeter_pass_keeps_its_height_though_its_place_is_unsure(seed: int)
         assert math.dist((p.x, p.y), (x, y)) < 1.5 * p.err_ft, p
 
 
+def test_a_fast_pass_does_not_bounce_off_a_far_floor() -> None:
+    a, b = (8.0147, 38.9814, 4.5), (24.5148, 28.9045, 4.5)
+    truth = pieces((1.0, still(*a)), (1.4827, thrown(a, b, 1.0, 1.4827)), (9.0, still(*b)))
+    spots = {1: a[:2], 2: b[:2]}
+    play = Play(
+        4.5, truth, spots, lambda t: 1 if t < 1 else 2, (0.4, 2.4253), missed=0.25, seed=1022
+    )
+    points = [p for p in play.run() if p.state == "pass" and p.z is not None]
+    assert all(p.z is not None and abs(p.z - truth(p.t)[2]) < 1.5 for p in points), points
+
+
 def test_a_pass_ends_in_the_other_players_hands() -> None:
     a, b = (23.0, 29.0, 4.5), (29.5, 13.0, 4.5)
     truth = pieces((1.0, still(*a)), (1.6, thrown(a, b, 1.0, 1.6)), (9.0, still(*b)))
