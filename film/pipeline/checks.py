@@ -11,7 +11,7 @@ from functools import cache, partial
 import cv2
 import numpy as np
 
-from film.domain.checks import ShotAnswer, apply_check, doubtful
+from film.domain.checks import ShotAnswer, apply_check, doubtful, once
 from film.domain.types import Event, Position, Track
 from film.models import prompts
 from film.models.codex import MOST_AT_ONCE, Checks, ShotCheck, sheet
@@ -75,7 +75,7 @@ def checks(ctx: Context) -> bytes:
         )
     result = pickle.dumps(
         [
-            replace(stretch, events=[after.get(e.id, e) for e in stretch.events])
+            replace(stretch, events=once([after.get(e.id, e) for e in stretch.events]))
             for stretch in whole.stretches
         ]
     )

@@ -12,6 +12,7 @@ SURE = 0.6  # confidence below this is doubtful
 _AGREED = 0.15
 _MATCH_S = 1.5
 _LINE_FT = 3.0
+_AGAIN_S = 3.0  # within this, a pass back would have been noticed
 _COURT = Court()
 
 
@@ -172,3 +173,25 @@ def apply_check(
         # elsewhere. A basket is not given to the other team on that alone.
         return replace(unsure, result=result, value=answer.value)
     return replace(after, result=result, value=answer.value)
+
+
+def once(events: list[Event]) -> list[Event]:
+    """Second looks can turn two events into the same pass. Nobody passes to a teammate twice
+    without getting the ball back, so of two such passes in a row the better known one stays."""
+    known = ("needs_review", "auto", "rewatched", "fixed")
+    out: list[Event] = []
+    for event in sorted(events, key=lambda e: e.t):
+        last = out[-1] if out else None
+        if (
+            last
+            and event.type == last.type == "pass"
+            and None not in (event.track, event.to_track)
+            and (event.track, event.to_track) == (last.track, last.to_track)
+            and event.t - last.t <= _AGAIN_S
+            and not event.status == last.status == "fixed"  # the owner's word
+        ):
+            if known.index(event.status) > known.index(last.status):
+                out[-1] = event
+            continue
+        out.append(event)
+    return out

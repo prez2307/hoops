@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from film.domain.checks import ShotAnswer, apply_check, doubtful, reconcile
+from film.domain.checks import ShotAnswer, apply_check, doubtful, once, reconcile
 from film.domain.events import find_events
 from film.domain.possessions import possessions
 from film.domain.types import BallPoint, BallState, Event, Position, Side, Track
@@ -542,3 +542,22 @@ def test_a_possession_does_not_end_before_its_own_events() -> None:
     ]
     first = possessions(events, ball.people, ball.points)[0]
     assert (first.offense, first.end) == ("home", 20)
+
+
+def test_two_looks_at_one_pass_leave_one_pass() -> None:
+    def pass_(t: float, i: int, track: int, to: int | None, status: str = "rewatched") -> Event:
+        return replace(ev(t, "pass", i=i, track=track, status=status), to_track=to)
+
+    def left(*events: Event) -> list[int]:
+        return [e.id for e in once(list(events))]
+
+    assert left(pass_(1, 1, 1, 2), pass_(1.4, 2, 1, 2), pass_(1.8, 3, 1, 2)) == [1]
+    # The one that was settled stays, whichever came first.
+    assert left(pass_(1, 1, 1, 2, "needs_review"), pass_(1.4, 2, 1, 2)) == [2]
+    assert left(pass_(1, 1, 1, 2), pass_(2.5, 2, 1, 2, "needs_review")) == [1]
+    # He got it back, or it is another pass.
+    assert left(pass_(1, 1, 1, 2), pass_(1.5, 2, 2, 1), pass_(2, 3, 1, 2)) == [1, 2, 3]
+    assert left(pass_(1, 1, 1, 2), pass_(1.4, 2, 1, 3)) == [1, 2]
+    assert left(pass_(1, 1, 1, None), pass_(1.4, 2, 1, None)) == [1, 2]
+    assert left(pass_(1, 1, 1, 2), pass_(9, 2, 1, 2)) == [1, 2]
+    assert left(pass_(1, 1, 1, 2, "fixed"), pass_(1.4, 2, 1, 2, "fixed")) == [1, 2]
