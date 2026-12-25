@@ -191,6 +191,9 @@ class FakeAstra:
         self.dead: list[tuple[float, float]] = []
         self.no_court = False
         self.refuse: dict[int, Exception] = {}  # by how many questions came before
+        self.silent: set[str] = set()  # what gets no answer
+        self.down_for = 0  # questions still to go without an answer
+        self.empty: set[int] = set()  # which looks, by their first moment, come back empty
 
     def ask(self, prompt: str, images: list[Path], schema: type[BaseModel]) -> Any:
         with self.lock:
@@ -198,7 +201,12 @@ class FakeAstra:
             if problem:
                 raise problem
             facts = prompt.encode() + b"".join(image.read_bytes() for image in images)
+            if self.down_for:
+                self.down_for -= 1
+                return None
             self.asked.append((schema.__name__, hashlib.sha256(facts).hexdigest()))
+        if schema.__name__ in self.silent:
+            return None
         pictures = [np.asarray(cv2.imread(str(image)), np.uint8) for image in images]
         answer, times = getattr(self, schema.__name__)(prompt, pictures)
         with self.lock:
@@ -227,6 +235,8 @@ class FakeAstra:
 
     def Anchors(self, prompt: str, pictures: list[Image]) -> tuple[Any, list[float]]:
         times = [when(picture) for picture in pictures]
+        if int(times[0]) in self.empty:
+            return {"frames": []}, []
         # Ids mean something only inside one request.
         ids = {n: f"P{(int(n) * 7 + int(times[0] * 10)) % 97}" for n in SPOTS}
         frames = []

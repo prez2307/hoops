@@ -28,14 +28,16 @@ Open <http://127.0.0.1:8000> and add a video. Nothing else is needed. The first 
 three 30-second chunks are done, and more follow while the rest is worked on.
 
 - Ctrl-C stops it at any time. The next start carries on, and redoes only what was in hand.
-- When the ChatGPT plan is used up, or Codex is signed out, the page says so. The work goes on by
-  itself when it can.
+- When the ChatGPT plan is used up, Codex is signed out or the internet is down, the page says so.
+  The work goes on by itself when it can.
+- A question Astra did not answer is asked again at the next start.
 - `uv run python -m film run <game> --from 600 --to 720` works on one part of a game, in seconds of
   the video, without the app.
 - `uv run python -m film usage <game>` shows how many requests to Astra each step has made.
 
 Everything is saved in `data/`: the videos, the database, the results of each step, and Astra's
-answers, which are never asked for twice.
+answers, so that a question is not asked again. Requests that are still out when it is stopped are
+the exception.
 
 ## How it is put together
 

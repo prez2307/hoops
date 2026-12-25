@@ -3,6 +3,7 @@
 import math
 import pickle
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from functools import cache, partial
 
@@ -12,10 +13,10 @@ import numpy as np
 from film.domain.checks import ShotAnswer, apply_check, doubtful
 from film.domain.types import Event, Position, Track
 from film.models import prompts
-from film.models.codex import Checks, ShotCheck, sheet
+from film.models.codex import Checks, NoAnswer, ShotCheck, sheet
 from film.pipeline import astra
 from film.pipeline.astra import Question, jpeg, shrunk
-from film.pipeline.runner import CHUNK_S, Context
+from film.pipeline.runner import CHUNK_S, Context, Partial
 from film.pipeline.whole import RIMS, Whole, between
 from film.vision.camera import to_pixel
 from film.vision.track import Views
@@ -59,41 +60,60 @@ def checks(ctx: Context) -> bytes:
         make = _question(ctx, whole, event, question, letters, partial(views, chunk))
         asked.append((event, letters, make))
     asked.sort(key=lambda one: one[0].type != "shot")
-    makes = [make for _, _, make in asked]
-    groups = [makes[i : i + AT_ONCE] for i in range(0, len(makes), AT_ONCE)]
-    looks = astra.side_by_side([partial(_look, ctx, group) for group in groups])
-    answers = [answer for group in looks for answer in group]
-    astra.check(answers)
-    for (event, letters, _), answer in zip(asked, answers, strict=True):
+    found: dict[int, ShotCheck] = {}  # by place in `asked`
+    makes = [(i, make) for i, (_, _, make) in enumerate(asked)]
+    groups = [dict(makes[i : i + AT_ONCE]) for i in range(0, len(makes), AT_ONCE)]
+    # Without any answer the replays are still worth having, so this does not wait.
+    with suppress(NoAnswer):
+        astra.side_by_side(ctx, [partial(_look, ctx, group, found) for group in groups])
+    for i, (event, letters, _) in enumerate(asked):
+        answer = found.get(i)
         after[event.id] = (
             apply_check(event, ShotAnswer(**answer.model_dump()), letters)
             if answer
             else replace(event, status="needs_review")
         )
-    return pickle.dumps(
+    result = pickle.dumps(
         [
             replace(stretch, events=[after.get(e.id, e) for e in stretch.events])
             for stretch in whole.stretches
         ]
     )
+    missing = len(asked) - len(found)
+    if missing:
+        # Asking all of them again at once is worth it only while something is answered.
+        raise Partial(result, f"events without an answer: {missing}", again=len(found) > 0)
+    return result
 
 
-def _look(ctx: Context, makes: list[Callable[[], Question]]) -> list[ShotCheck | None]:
-    """The answers for a few events. They are kept one by one, so that an event is not asked about
-    again when a later run has it beside others."""
-    questions = [make() for make in makes]
-    answers = [astra.recall(ctx, "checks", question, ShotCheck) for question in questions]
-    left = [i for i, answer in enumerate(answers) if answer is None]
-    if left:
-        words = prompts.checks([(questions[i][0], len(questions[i][1])) for i in left])
-        pictures = [picture for i in left for picture in questions[i][1]]
-        reply = astra.send(ctx, "checks", (words, pictures), Checks)
-        for one in reply.events if reply else []:
-            if 0 <= one.event < len(left):
-                i = left[one.event]
-                answers[i] = answer = ShotCheck(**one.model_dump(exclude={"event"}))
-                astra.keep(ctx, questions[i], answer)
-    return answers
+def check_words(ctx: Context) -> list[str]:
+    """Every prompt of this step."""
+    kinds = ("shot", "pass", "steal", "rebound", "turnover")
+    return [prompts.checks([]), *(prompts.check(kind, "", 0, True) for kind in kinds)]
+
+
+def _look(
+    ctx: Context, makes: dict[int, Callable[[], Question]], found: dict[int, ShotCheck]
+) -> bool | None:
+    """Adds the answers for a few events to `found`; None when a request brought nothing. They are
+    kept one by one, so that an event is not asked about again when a later run has it beside
+    others."""
+    questions = {i: make() for i, make in makes.items()}
+    for i, question in questions.items():
+        if known := astra.recall(ctx, "checks", question, ShotCheck):
+            found[i] = known
+    left = [i for i in questions if i not in found]
+    if not left:
+        return True
+    words = prompts.checks([(questions[i][0], len(questions[i][1])) for i in left])
+    pictures = [picture for i in left for picture in questions[i][1]]
+    reply = astra.send(ctx, "checks", (words, pictures), Checks)
+    for one in reply.events if reply else []:
+        if 0 <= one.event < len(left):
+            i = left[one.event]
+            found[i] = answer = ShotCheck(**one.model_dump(exclude={"event"}))
+            astra.keep(ctx, questions[i], answer)
+    return True if reply else None
 
 
 def _letters(whole: Whole, t: float) -> dict[str, Track]:

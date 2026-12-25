@@ -35,6 +35,7 @@ RIMS = {"left": rim("left"), "right": rim("right")}
 MANY = (
     10_000  # more tracks than a chunk ever has; a track's id is its chunk times this, and its own
 )
+EDGE_S = 0.7  # how far apart two chunks put one event at the edge between them
 SAME_FT, APART_FT = 1.5, 1.0  # on both sides of a chunk edge, and how much further anybody else is
 
 # --- What the steps leave for each other
@@ -201,6 +202,37 @@ def _cut(people: Mapping[int, list[Position]], a: float, b: float) -> dict[int, 
 # --- What happened
 
 
+def _one_log(chunks: dict[int, list[Logged]], start_s: float) -> list[Logged]:
+    """The logs one after the other. Two chunks see the time around the edge between them, and an
+    event there is often a little apart in each, or on both sides of it."""
+    out: list[Logged] = []
+    for chunk in sorted({*chunks, *(chunk + 1 for chunk in chunks)}):
+        edge = start_s + chunk * CHUNK_S
+        now = [one for one in chunks.get(chunk, []) if one.t >= edge]
+        # What the chunk before says from just before the edge on. It saw what led up to it.
+        before = [one for one in chunks.get(chunk - 1, []) if one.t >= edge - EDGE_S]
+        # One to one, and never two of the same chunk: a putback is two shots.
+        pairs = sorted(
+            (abs(a.t - b.t), i, j)
+            for i, a in enumerate(before)
+            for j, b in enumerate(now)
+            if (a.event.type, a.event.team) == (b.event.type, b.event.team)
+        )
+        gone: set[int] = set()
+        used: set[int] = set()
+        for apart, i, j in pairs:
+            if apart < EDGE_S and i not in used and j not in gone:
+                used.add(i)
+                gone.add(j)
+        out += [
+            one
+            for i, one in enumerate(before)
+            if one.t >= edge and (i in used or one.t < edge + EDGE_S)
+        ]
+        out += [one for j, one in enumerate(now) if j not in gone and one.t < edge + CHUNK_S]
+    return sorted(out, key=lambda one: one.t)
+
+
 def _from_log(logged: Logged, tracks: list[Track], people: Mapping[int, list[Position]]) -> Event:
     said = logged.event
     side = cast(Side, SIDES[said.team] if said.team else "other")
@@ -278,10 +310,8 @@ def game(ctx: Context) -> bytes:
     chunks: dict[int, Tracked] = {
         chunk: pickle.loads(data) for chunk, data in ctx.read_chunks("track").items()
     }
-    logged: list[Logged] = []
-    for chunk, data in ctx.read_chunks("log").items():
-        start = ctx.start_s + chunk * CHUNK_S
-        logged += [one for one in pickle.loads(data) if start <= one.t < start + CHUNK_S]
+    logs = {chunk: pickle.loads(data) for chunk, data in ctx.read_chunks("log").items()}
+    logged = _one_log(logs, ctx.start_s)
     tracks, people, ball, same = _together(chunks, ctx.start_s, roster(ctx))
 
     failed = ctx.settled - set(chunks)

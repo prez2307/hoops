@@ -7,7 +7,7 @@ Step results are pickles: only this program writes them, into its own folder.
 
 import pickle
 from collections.abc import Callable, Iterable, Iterator
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 
 import numpy as np
@@ -19,12 +19,14 @@ from film.models.codex import (
     AnchorFrame,
     Anchors,
     CourtPoints,
+    NoAnswer,
     PlayLog,
     PlaySheet,
     sheet,
 )
-from film.pipeline.astra import NoAnswer, Question, ask, ask_all, jpeg, shrunk
-from film.pipeline.checks import checks
+from film.pipeline import astra
+from film.pipeline.astra import Question, ask, jpeg, shrunk, side_by_side
+from film.pipeline.checks import check_words, checks
 from film.pipeline.replay import browser_key
 from film.pipeline.runner import CHUNK_S, Context, Step
 from film.pipeline.whole import RIMS, Logged, Plays, Span, Tracked, game, replay, roster
@@ -46,6 +48,7 @@ FULL_WIDTH = 1920
 LOG_FPS, LOG_FRAMES, LOG_COLUMNS, LOG_WIDTH = 3.0, 16, 4, 480  # frames are on each sheet
 PILE_S = 0.3  # a pile of players shorter than this is a crossing; two closer than this are one
 MOST_PILED_S = 3.0  # of extra looks in a chunk: each second of them costs about a request
+NO_COURT = 3  # frames without an answer, and none with one, before it is taken for an outage
 TRY_AGAIN = 20  # chunks before Astra is asked again for a court it could not find
 
 
@@ -75,7 +78,10 @@ def _plays(ctx: Context) -> bytes:
         cells = [(str(i), image) for i, (_, image) in enumerate(group)]
         return prompts.PLAYS, [jpeg(sheet(cells, STILL_COLUMNS))]
 
-    answers = ask_all(ctx, "plays", [lambda g=g: question(g) for g in groups], PlaySheet)
+    def answer_to(group: list[tuple[float, Image]]) -> PlaySheet | None:
+        return ask(ctx, "plays", question(group), PlaySheet, _every_frame(len(group)))
+
+    answers = side_by_side(ctx, [partial(answer_to, group) for group in groups])
     dead, scores = set(), []
     for group, answer in zip(groups, answers, strict=True):
         if answer is None:
@@ -86,7 +92,11 @@ def _plays(ctx: Context) -> bytes:
             scores.append((group[-1][0], answer.scoreboard))
     # What nobody called dead is live: a play left out is worse than a few requests too many.
     spans = _spans([(t, t not in dead) for t, _ in shots], ctx.start_s, ctx.end_s)
-    return pickle.dumps(Plays(spans, size, scores))
+    return astra.whole(pickle.dumps(Plays(spans, size, scores)), answers.count(None))
+
+
+def _every_frame(count: int) -> Callable[[PlaySheet | Anchors], bool]:
+    return lambda answer: set(range(count)) <= {one.frame for one in answer.frames}
 
 
 def _spans(shown: list[tuple[float, bool]], start_s: float, end_s: float) -> list[Span]:
@@ -111,30 +121,32 @@ class _Marks:
 
     def __init__(self, ctx: Context, step: str):
         self.ctx, self.step = ctx, step
-        self.asked = self.answered = 0
+        self.asked = self.missing = 0
 
     def read(self, image: Image) -> dict[str, tuple[float, float, bool]]:
         height, width = image.shape[:2]
         question = prompts.court(width, height), [jpeg(image)]
         points = ask(self.ctx, self.step, question, CourtPoints)
         self.asked += 1
-        self.answered += points is not None
+        self.missing += points is None
+        if self.missing == self.asked and (self.ctx.careful or self.asked == NO_COURT):
+            raise NoAnswer(astra.NOTHING)
         return {p.name: (p.x, p.y, p.sure) for p in points.points} if points else {}
 
     def check(self) -> None:
         """No answer at all is not the same as no court."""
-        if self.asked and not self.answered:
-            raise NoAnswer(f"Astra read none of {self.asked} frames for the court")
+        if self.asked and self.missing == self.asked:
+            raise NoAnswer(astra.NOTHING)
 
 
 def _court(ctx: Context) -> bytes:
     """The marked frames, as views. Empty when no court was found."""
     plays: Plays = pickle.loads(ctx.read("plays"))
-    astra = _Marks(ctx, "court")
-    marks = find_marks(ctx.video, _places(plays.live, COURT_PLACES), astra.read)
-    astra.check()
+    reader = _Marks(ctx, "court")
+    marks = find_marks(ctx.video, _places(plays.live, COURT_PLACES), reader.read)
+    reader.check()
     views = solve_marks(marks, plays.size, Court())[1] if marks else {}
-    return pickle.dumps(judge(ctx.video, views) if views else {})
+    return astra.whole(pickle.dumps(judge(ctx.video, views) if views else {}), reader.missing)
 
 
 def _places(spans: list[Span], count: int) -> list[float]:
@@ -175,7 +187,9 @@ def _detect(ctx: Context) -> bytes:
 def _camera(ctx: Context) -> bytes:
     seen: list[Seen] = pickle.loads(ctx.read("detect"))
     people = _nearest_people(seen)
-    return pickle.dumps([view for a, b in _live(ctx) for view in _views(ctx, people, a, b)])
+    reader = _Marks(ctx, "camera")
+    views = [view for a, b in _live(ctx) for view in _views(ctx, reader, people, a, b)]
+    return astra.whole(pickle.dumps(views), reader.missing)
 
 
 def _nearest_people(seen: list[Seen]) -> Callable[[float], list[Box]]:
@@ -189,7 +203,9 @@ def _nearest_people(seen: list[Seen]) -> Callable[[float], list[Box]]:
     return people
 
 
-def _views(ctx: Context, people: Callable[[float], list[Box]], a: float, b: float) -> list[View]:
+def _views(
+    ctx: Context, reader: _Marks, people: Callable[[float], list[Box]], a: float, b: float
+) -> list[View]:
     """The camera through one stretch. The court step's marked frames come first. When they do not
     fit, the camera was moved: then what an earlier chunk found after the move, then Astra."""
     marked: dict[float, View] = pickle.loads(ctx.read("court"))
@@ -210,14 +226,14 @@ def _views(ctx: Context, people: Callable[[float], list[Box]], a: float, b: floa
                 return again
         elif ctx.chunk - tried < TRY_AGAIN:
             return views  # up to 24 requests, and just now they gave nothing
-    astra = _Marks(ctx, "camera")
-    views = find_again(ctx.video, views, astra.read, people)
-    astra.check()
+    views = find_again(ctx.video, views, reader.read, people)
+    reader.check()
     good = [] if _lost(views) else [view for view in views if view.ok]
     some = good[:: max(1, len(good) // 5)]
     fresh = judge(ctx.video, {view.t: view for view in some}) if some else {}
     fresh = {t: view for t, view in fresh.items() if view.ok}
-    ctx.store.put(key(ctx.chunk), pickle.dumps(fresh))
+    if fresh or not reader.missing:  # with answers missing, nothing found means little
+        ctx.store.put(key(ctx.chunk), pickle.dumps(fresh))
     return views
 
 
@@ -244,7 +260,10 @@ def _anchors(ctx: Context) -> bytes:
     def question(group: list[float]) -> Question:
         return prompts.anchors(len(group), *size), [pictures[t][1] for t in group]
 
-    answers = ask_all(ctx, "anchors", [lambda g=g: question(g) for g in groups], Anchors)
+    def answer_to(group: list[float]) -> Anchors | None:
+        return ask(ctx, "anchors", question(group), Anchors, _every_frame(len(group)))
+
+    answers = side_by_side(ctx, [partial(answer_to, group) for group in groups])
     looks = [
         [
             _look(pictures[group[frame.frame]][0], frame, scale)
@@ -254,7 +273,7 @@ def _anchors(ctx: Context) -> bytes:
         for group, answer in zip(groups, answers, strict=True)
         if answer
     ]
-    return pickle.dumps(looks)
+    return astra.whole(pickle.dumps(looks), answers.count(None))
 
 
 def _look(t: float, frame: AnchorFrame, scale: float) -> Anchor:
@@ -325,7 +344,7 @@ def _log(ctx: Context) -> bytes:
     sheets = [jpeg(sheet(part, LOG_COLUMNS)) for part in parts]
     answer = ask(ctx, "log", (prompts.log(len(cells)), sheets), PlayLog)
     if answer is None:
-        raise NoAnswer("Astra did not write down this stretch")
+        raise NoAnswer(astra.NOTHING)
     return pickle.dumps(
         [Logged(times[e.frame], e) for e in answer.events if 0 <= e.frame < len(times)]
     )
@@ -346,18 +365,39 @@ def _track(ctx: Context) -> bytes:
     return pickle.dumps(Tracked(people, who, looks, ball))
 
 
+# The words of the prompts are part of a step's input, so that a change to them reaches the chunks
+# that are finished. Of `plays` a chunk uses its own stretches only: when one sheet changes, the
+# rest of the game is not detected again.
 STEPS: list[Step] = [
     Step("prepare", 1, (), False, _prepare, lane="copy"),
-    Step("plays", 1, (), False, _plays, lane="astra"),
-    Step("court", 1, ("plays",), False, _court, lane="astra"),
-    Step("detect", 1, ("plays",), True, _detect, lane="detect"),
-    Step("camera", 1, ("plays", "court", "detect"), True, _camera),
-    Step("anchors", 1, ("plays", "detect"), True, _anchors, lane="astra"),
+    Step("plays", 1, (), False, _plays, lane="astra", also=lambda _: prompts.PLAYS),
+    Step("court", 1, ("plays",), False, _court, lane="astra", also=lambda _: prompts.court(0, 0)),
+    Step("detect", 1, ("plays",), True, _detect, lane="detect", also=_live, partly=("plays",)),
+    Step("camera", 1, ("plays", "court", "detect"), True, _camera, also=_live, partly=("plays",)),
+    Step(
+        "anchors",
+        1,
+        ("plays", "detect"),
+        True,
+        _anchors,
+        lane="astra",
+        also=lambda ctx: [_live(ctx), prompts.anchors(0, 0, 0)],
+        partly=("plays",),
+    ),
     # It does not read what was detected. Waiting for it keeps the log from using up the plan far
     # ahead of the possessions it belongs to.
-    Step("log", 1, ("plays", "detect"), True, _log, lane="astra"),
+    Step(
+        "log",
+        1,
+        ("plays", "detect"),
+        True,
+        _log,
+        lane="astra",
+        also=lambda ctx: [_live(ctx), prompts.log(0)],
+        partly=("plays",),
+    ),
     Step("track", 1, ("detect", "camera", "anchors"), True, _track),
     Step("game", 1, ("plays", "track", "log"), False, game, also=roster),
-    Step("checks", 1, ("game", "camera"), False, checks, lane="astra"),
+    Step("checks", 1, ("game", "camera"), False, checks, lane="astra", also=check_words),
     Step("replay", 1, ("plays", "game", "checks"), False, replay),
 ]

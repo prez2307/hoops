@@ -85,6 +85,9 @@ def fake_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Fake
         shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/fake.py" "$@"\n')
         shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr(codex, "_gate", codex._Gate())
     monkeypatch.setattr(codex, "BACKOFF_S", 0.0)
     yield Fake(folder)
@@ -206,6 +209,22 @@ def test_api_keys_are_never_passed(fake_codex: Fake, monkeypatch: pytest.MonkeyP
     ask("hi", [], Scoreboard)
     assert not set(removed) & set(fake_codex.last_env)
     assert fake_codex.last_env["CODEX_HOME"] == "/somewhere"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_file_that_could_hold_a_paid_key_stops_it(
+    fake_codex: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moved: bool
+) -> None:
+    folder = tmp_path / ("elsewhere" if moved else ".codex")
+    folder.mkdir()
+    if moved:
+        monkeypatch.setenv("CODEX_HOME", str(folder))
+    (folder / ".env").write_text("OPENAI_API_KEY=x")
+    with pytest.raises(SignedOut, match=r"\.env"):
+        ask("hi", [], ShotCheck)
+    assert fake_codex.calls == []
+    (folder / ".env").unlink()
+    assert ask("hi", [], ShotCheck) is not None
 
 
 def test_astra_is_named_every_time(fake_codex: Fake) -> None:

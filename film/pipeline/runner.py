@@ -9,8 +9,9 @@ Whole-game steps that need chunks run on the chunks that are finished: early on,
 at the end. That is how the first plays show up while the rest is still being worked on.
 
 A chunk that fails three times is skipped by the chunked steps that need it, whole-game steps run
-on the chunks that exist, and the game finishes. The next run tries it again. A used-up plan or a
-missing sign-in is not a failure: what asks Astra waits, and the rest goes on.
+on the chunks that exist, and the game finishes. The next run tries it again. A used-up plan, a
+missing sign-in or no answer to anything is not a failure: what asks Astra waits, and the rest goes
+on.
 """
 
 import hashlib
@@ -30,7 +31,7 @@ from typing import Any, Literal
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
-from film.models.codex import PlanLimit, SignedOut
+from film.models.codex import NoAnswer, PlanLimit, SignedOut
 from film.pipeline.db import Game, Run, save_events
 from film.pipeline.store import Store
 from film.vision.video import probe
@@ -42,6 +43,7 @@ WHOLE = -1  # the "chunk" of a whole-game step
 FIRST_PLAYS, MORE_PLAYS = 3, 20  # finished chunks before whole-game steps run, and run again
 PLAN_WAIT = timedelta(minutes=15)  # when Codex does not say when the plan is back
 SOON = timedelta(minutes=1)  # between looks for a sign-in, and the least wait for the plan
+OUTAGE_WAIT, LONGEST_OUTAGE_WAIT = timedelta(minutes=5), timedelta(hours=1)  # it doubles
 
 Lane = Literal["local", "detect", "copy", "astra"]
 # How many steps each lane works on at once. Detection cannot share the graphics card with itself.
@@ -64,6 +66,8 @@ class Context:
     inputs: dict[str, dict[int, str]] = field(default_factory=dict)  # step -> chunk -> key
     # For a whole-game step, the chunks that are finished. One without a result failed.
     settled: frozenset[int] = frozenset()
+    answered: threading.Event = field(default_factory=threading.Event)  # set by every answer
+    careful: bool = False  # Astra may be out of reach: ask one question, then the rest
 
     def read(self, step: str, chunk: int | None = None) -> bytes:
         """A needed step's result: the whole-game one, or the one for this chunk or the given one."""
@@ -91,6 +95,17 @@ class Step:
     lane: Lane = "local"
     # Database rows it reads, as JSON, so that a change to them runs it again.
     also: Callable[[Context], Any] | None = None
+    # Needs of which it uses only what `also` gives. Other changes to them do not run it again.
+    partly: tuple[str, ...] = ()
+
+
+class Partial(Exception):
+    """Raised by a step with its result when some of its questions had no answer. It is tried
+    again, then the result is used, and the next start asks for the rest."""
+
+    def __init__(self, result: bytes, why: str, again: bool = True) -> None:
+        super().__init__(why)
+        self.result, self.again = result, again
 
 
 Progress = Callable[[str, int | None, str], None]  # step, chunk, done/failed/skipped/waiting
@@ -167,34 +182,50 @@ class _Job:
         self.ready: dict[Task, _Work] = {}
         self.busy: Counter[Lane] = Counter()
         self.results: queue.SimpleQueue[tuple[_Work, str | BaseException]] = queue.SimpleQueue()
+        self.order: dict[Task, int] = {}  # the place of each task in the list of work
         self.hold: datetime | None = None  # until when Astra is left alone
-        self.held: set[Task] = set()
+        self.held: set[Task] = set()  # refused, and still to be done
+        self.asking: set[Task] = set()  # at work, and likely to ask Astra
+        self.quiet = False  # nothing has been answered since a step had no answer at all
+        self.outages = 0  # waits in a row for that
+        self.mute: set[Task] = set()  # had no answer at all
+        # What the last replays were made from. Fewer chunks would take plays away again.
+        self.shown_key = f"games/{game_id}/shown.json"
+        there = ctx.store.exists(self.shown_key)
+        self.shown = set(json.loads(ctx.store.get(self.shown_key))) if there else set()
 
     def run(self) -> None:
         chunked = [name for name, step in self.steps.items() if step.chunked]
         early = [n for n, step in self.steps.items() if not step.chunked and n not in self.late]
         # A chunk at a time, so that the first possessions are finished first.
         todo = [(name, WHOLE) for name in early] + [(n, c) for c in self.chunks for n in chunked]
-        shown: list[int] | None = None
+        late = [(name, WHOLE) for name in self.late]
+        self.order = {task: i for i, task in enumerate([*late, *todo])}
+        used: list[int] | None = None
         next_plays = FIRST_PLAYS
         while True:
-            todo = [task for task in todo if not self.start(task)]
+            # A step that Astra did not answer lets the others try first. It may be the question.
+            todo = [task for task in sorted(todo, key=self.place) if not self.start(task)]
             working = self.busy.total() > 0
             if not any((name, WHOLE) in todo for name in self.late) and not any(
                 (name, WHOLE) in self.ready for name in self.late
             ):
                 finished = self.in_a_row(chunked)
-                last = not todo and not working and finished != shown
-                if self.late and (last or len(finished) >= next_plays):
-                    self.finished = shown = finished
+                last = not todo and not working and finished != used
+                more = len(finished) >= next_plays and self.shown <= set(finished)
+                if self.late and (last or more):
+                    self.finished = used = finished
                     next_plays = len(finished) + MORE_PLAYS
                     for name in self.late:
                         self.state.pop((name, WHOLE), None)
-                    todo = [(name, WHOLE) for name in self.late] + todo
+                    todo += late
                     continue
             if not todo and not working:
                 return
             self.wait(todo)
+
+    def place(self, task: Task) -> tuple[bool, int]:
+        return task in self.mute, self.order[task]
 
     def in_a_row(self, chunked: list[str]) -> list[int]:
         """The finished chunks before the first one still to come. One after that could show a
@@ -222,15 +253,18 @@ class _Job:
             if work is None:
                 return True
             self.ready[task] = work
-        if self.hold and (step.lane == "astra" or task in self.held):
+        asks = step.lane == "astra" or task in self.held
+        if asks and (self.hold or (self.quiet and self.asking)):
             return False
         if self.busy[step.lane] >= LANES[step.lane]:
             return False
         self.busy[step.lane] += 1
+        if asks:
+            self.asking.add(task)
+        work = self.ready[task]
+        work.ctx = replace(work.ctx, careful=self.quiet)
         # Daemons: a stop must not wait minutes for what is in hand. It is redone.
-        threading.Thread(
-            target=self.work, args=(self.ready[task],), name=f"film-{name}", daemon=True
-        ).start()
+        threading.Thread(target=self.work, args=(work,), name=f"film-{name}", daemon=True).start()
         return True
 
     def work(self, work: _Work) -> None:
@@ -243,39 +277,75 @@ class _Job:
 
     def wait(self, todo: list[Task]) -> None:
         """Until something finishes or Astra may be asked again."""
-        timeout = None
-        if self.hold:
-            # Short waits, as a computer that slept does not count the time.
-            left = (self.hold - datetime.now(UTC)).total_seconds()
-            timeout = min(max(left, 0.0), 30.0)
-        try:
-            work, outcome = self.results.get(timeout=timeout)
-        except queue.Empty:
-            if self.hold and datetime.now(UTC) >= self.hold:
-                self.hold = None
-                self.held.clear()
-            return
+        while True:
+            # Never long: on Windows Ctrl-C waits for this, and a computer that slept does not
+            # count the time.
+            try:
+                work, outcome = self.results.get(timeout=1.0)
+            except queue.Empty:
+                if self.hear():
+                    return
+                if self.hold and datetime.now(UTC) >= self.hold:
+                    self.hold = None
+                    return
+                continue
+            break
+        self.hear()
         task = work.step.name, work.chunk
         self.busy[work.step.lane] -= 1
-        if isinstance(outcome, PlanLimit | SignedOut):
-            now = datetime.now(UTC)
-            until = now + (PLAN_WAIT if isinstance(outcome, PlanLimit) else SOON)
-            if isinstance(outcome, PlanLimit) and outcome.retry_at:
-                # Codex names the minute, which may have begun already.
-                until = max(outcome.retry_at, now + SOON)
-            self.hold = max(until, self.hold or until)
-            self.held.add(task)
-            todo.insert(0, task)
+        self.asking.discard(task)
+        if isinstance(outcome, NoAnswer) and task in self.mute and not self.quiet:
+            # Others have been answered since, so it is this question.
+            self.record(work, "failed", error="".join(traceback.format_exception(outcome)))
+            self.settle(work, "failed")
+        elif isinstance(outcome, PlanLimit | SignedOut | NoAnswer):
+            self.refuse(task, outcome)
+            todo.append(task)
             self.tell(task, "waiting")
         elif isinstance(outcome, BaseException):
             raise outcome
         else:
             self.settle(work, outcome)
 
+    def hear(self) -> bool:
+        """Whether an answer has just ended an outage."""
+        if not (self.quiet and self.ctx.answered.is_set()):
+            return False
+        self.quiet, self.outages, self.hold = False, 0, None
+        return True
+
+    def refuse(self, task: Task, why: PlanLimit | SignedOut | NoAnswer) -> None:
+        now = datetime.now(UTC)
+        self.held.add(task)
+        if isinstance(why, NoAnswer):
+            self.mute.add(task)
+            if self.hold is None:  # not one that was still at work when the wait began
+                self.hold = now + min(OUTAGE_WAIT * 2**self.outages, LONGEST_OUTAGE_WAIT)
+                self.outages += 1
+            self.quiet = True
+            self.ctx.answered.clear()
+            return
+        until = now + (PLAN_WAIT if isinstance(why, PlanLimit) else SOON)
+        if isinstance(why, PlanLimit) and why.retry_at:
+            # Codex names the minute, which may have begun already.
+            until = max(why.retry_at, now + SOON)
+        self.hold = until if self.quiet or not self.hold else max(until, self.hold)
+        self.quiet, self.outages = False, 0  # that was an answer of a kind
+
     def settle(self, work: _Work, state: str) -> None:
         task = work.step.name, work.chunk
         self.ready.pop(task, None)
+        self.held.discard(task)
+        self.mute.discard(task)
+        if state == "partial":
+            # Its hash is of what there is, so that what needs it runs again when more comes.
+            some = work.digest.encode() + self.ctx.store.get(work.key)
+            self.hashes[task] = hashlib.sha256(some).hexdigest()[:32]
+            state = "done"
         self.state[task] = state
+        if state == "done" and self.late and task == (self.late[-1], WHOLE):
+            self.shown = set(self.finished)
+            self.ctx.store.put(self.shown_key, json.dumps(self.finished).encode())
         if state == "done":
             self.keys[task] = work.key
         else:
@@ -301,24 +371,30 @@ class _Job:
             inputs[name] = {c: self.keys[name, c] for c in wanted if c in there}
             # When a missing chunk turns up, or turns out to have failed, they run again.
             gone = {c: "failed" if c in self.finished else None for c in wanted}
-            hashes.append([self.hashes[name, c] if c in there else gone[c] for c in wanted])
+            if name not in step.partly:
+                hashes.append([self.hashes[name, c] if c in there else gone[c] for c in wanted])
         blocked = [name for name in step.needs if not inputs[name]]
 
+        number = None if chunk == WHOLE else chunk
+        ctx = self.context(number, inputs)
         parts = [step.name, step.version, self.video, chunk, hashes]
-        if step.also:
-            parts.append(step.also(self.ctx))
+        if step.also and not blocked:
+            parts.append(step.also(ctx))
         digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
         self.hashes[step.name, chunk] = digest
-        number = None if chunk == WHOLE else chunk
         part = "all" if number is None else number
         # ponytail: the results of earlier whole-game runs stay, about ten a game. Delete them
         # when disk space matters.
         key = f"games/{self.ctx.game_id}/{step.name}/v{step.version}/{digest}/{part}.bin"
-        work = _Work(step, chunk, self.context(number, inputs), digest, key)
+        work = _Work(step, chunk, ctx, digest, key)
 
-        if not blocked and self.saved(step, chunk, digest) and self.ctx.store.exists(key):
-            self.settle(work, "done")
-        elif chunk != WHOLE and chunk not in self.wanted:
+        outside = chunk != WHOLE and chunk not in self.wanted
+        saved = (
+            self.saved(step, chunk, digest) if not blocked and self.ctx.store.exists(key) else None
+        )
+        if saved == "done" or (saved == "partial" and outside):
+            self.settle(work, saved)
+        elif outside:
             self.settle(work, "absent")
         elif blocked:
             self.record(work, "skipped", error=f"needs {', '.join(blocked)}")
@@ -331,19 +407,26 @@ class _Job:
         # Marked first: if the PC stops now, the chunk is left unfinished and is redone.
         self.record(work, "running")
         began = time.monotonic()
-        error = None
+        state, error = "failed", None
         for _ in range(TRIES):
+            again = False
             try:
-                self.ctx.store.put(work.key, work.step.run(work.ctx))
-                error = None
-                break
-            except (PlanLimit, SignedOut) as problem:
+                try:
+                    result, state, error = work.step.run(work.ctx), "done", None
+                except Partial as some:
+                    result, state, error = some.result, "partial", str(some)
+                    again = some.again
+                self.ctx.store.put(work.key, result)
+            except (PlanLimit, SignedOut, NoAnswer) as problem:
                 self.record(work, "waiting", error=str(problem))
                 raise
             except Exception:  # noqa: BLE001 (any step error; not Ctrl-C)
-                error = traceback.format_exc()
-        state = "failed" if error else "done"
-        self.record(work, state, time.monotonic() - began, error)
+                state, error, again = "failed", traceback.format_exc(), True
+            if not again:
+                break
+        # What has a result is done for everybody else; the error says that some is missing.
+        done = "failed" if state == "failed" else "done"
+        self.record(work, done, time.monotonic() - began, error)
         return state
 
     def context(self, chunk: int | None, inputs: dict[str, dict[int, str]]) -> Context:
@@ -378,10 +461,13 @@ class _Job:
             )
         ).one_or_none()
 
-    def saved(self, step: Step, chunk: int, digest: str) -> bool:
+    def saved(self, step: Step, chunk: int, digest: str) -> str | None:
+        """done, partial, or None when it has to run."""
         with Session(self.ctx.db) as session:
             run = self.row(session, step, chunk)
-            return run is not None and run.state == "done" and run.input_hash == digest
+            if run is None or run.state != "done" or run.input_hash != digest:
+                return None
+            return "partial" if run.error else "done"
 
     def record(
         self, work: _Work, state: str, seconds: float | None = None, error: str | None = None

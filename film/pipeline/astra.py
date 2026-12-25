@@ -2,7 +2,8 @@
 
 The ChatGPT plan is limited. An answer is kept in the store under a hash of the question (words,
 pictures and the form of the answer), so a restart, a changed later step or a whole-game step run
-again never pays for it twice. When Astra gave no answer nothing is kept, and it can be asked again.
+again does not pay for it twice. When Astra gave no answer nothing is kept, and it can be asked
+again. So can a question that was still out when the program stopped.
 """
 
 import hashlib
@@ -21,17 +22,14 @@ import numpy as np
 from pydantic import BaseModel
 
 from film.models import codex
-from film.pipeline.runner import Context
+from film.models.codex import NoAnswer
+from film.pipeline.runner import Context, Partial
 from film.pipeline.store import Store
 from film.vision.video import Image
 
 Question = tuple[str, list[bytes]]  # the words and the JPEG pictures
 
 _log = threading.Lock()
-
-
-class NoAnswer(Exception):
-    """Astra answered none of a step's questions, so something is wrong with more than one."""
 
 
 def jpeg(image: Image) -> bytes:
@@ -69,8 +67,14 @@ def keep(ctx: Context, question: Question, answer: BaseModel) -> None:
     ctx.store.put(_key(ctx, question, type(answer)), answer.model_dump_json().encode())
 
 
-def send[T: BaseModel](ctx: Context, step: str, question: Question, schema: type[T]) -> T | None:
-    """One request, whatever is kept."""
+def _any(answer: object) -> bool:
+    return True
+
+
+def send[T: BaseModel](
+    ctx: Context, step: str, question: Question, schema: type[T], full: Callable[[T], bool] = _any
+) -> T | None:
+    """One request, whatever is kept. An answer that is not `full` is none."""
     prompt, pictures = question
     began = time.monotonic()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
@@ -78,36 +82,47 @@ def send[T: BaseModel](ctx: Context, step: str, question: Question, schema: type
         for path, picture in zip(paths, pictures, strict=True):
             path.write_bytes(picture)
         answer = codex.ask(prompt, paths, schema)
+    if answer is not None:
+        ctx.answered.set()  # Astra can be reached, whatever it said
+        if not full(answer):
+            answer = None
     _note(ctx, step, "unanswered" if answer is None else "asked", time.monotonic() - began)
     return answer
 
 
-def ask[T: BaseModel](ctx: Context, step: str, question: Question, schema: type[T]) -> T | None:
+def ask[T: BaseModel](
+    ctx: Context, step: str, question: Question, schema: type[T], full: Callable[[T], bool] = _any
+) -> T | None:
     answer = recall(ctx, step, question, schema)
     if answer is None:
-        answer = send(ctx, step, question, schema)
+        answer = send(ctx, step, question, schema, full)
         if answer is not None:
             keep(ctx, question, answer)
     return answer
 
 
-def side_by_side[T](jobs: Sequence[Callable[[], T]]) -> list[T]:
+def side_by_side[T](ctx: Context, jobs: Sequence[Callable[[], T | None]]) -> list[T | None]:
+    """What each job gives, None for one that Astra did not answer. NoAnswer if none was."""
+    first: list[T | None] = []
+    while ctx.careful and not ctx.answered.is_set() and len(first) < len(jobs):
+        first.append(jobs[len(first)]())
+        if first[-1] is None and not ctx.answered.is_set():
+            raise NoAnswer(NOTHING)
     with ThreadPoolExecutor(codex.MOST_AT_ONCE) as pool:
-        return list(pool.map(lambda job: job(), jobs))
+        out = first + list(pool.map(lambda job: job(), jobs[len(first) :]))
+    if out and all(one is None for one in out):
+        raise NoAnswer(NOTHING)
+    return out
 
 
-def ask_all[T: BaseModel](
-    ctx: Context, step: str, questions: Sequence[Callable[[], Question]], schema: type[T]
-) -> list[T | None]:
-    """The answers, in the order of the questions, which are made only when it is their turn."""
-    answers = side_by_side([lambda make=make: ask(ctx, step, make(), schema) for make in questions])
-    check(answers)
-    return answers
+NOTHING = "Astra gives no answer"
 
 
-def check(answers: Sequence[object]) -> None:
-    if answers and all(answer is None for answer in answers):
-        raise NoAnswer(f"Astra answered none of {len(answers)} questions")
+def whole(result: bytes, missing: int) -> bytes:
+    """The step's result, marked when some of its questions had no answer."""
+    if missing:
+        raise Partial(result, f"questions without an answer: {missing}")
+    return result
 
 
 # --- What it took

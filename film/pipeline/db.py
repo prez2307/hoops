@@ -162,7 +162,7 @@ class Run(GameRow):
     input_hash: Mapped[str]
     state: Mapped[str]  # running, waiting, done, failed or skipped
     seconds: Mapped[float | None]
-    error: Mapped[str | None]  # the traceback, or why it waits or was skipped
+    error: Mapped[str | None]  # the traceback, why it waits or was skipped, or what is missing
 
 
 def fix_event(session: Session, event: Event, field: str, value: Any) -> None:

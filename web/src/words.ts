@@ -63,7 +63,11 @@ export const stepName = (step: string) => STEPS[step] ?? upper(step)
 
 /** Why part of the work stands still. Nothing is lost, and it goes on by itself. */
 export const waitingFor = (reason: string) =>
-  /sign|not found/i.test(reason)
+  reason.includes('.env')
+    ? 'Waiting: there is a .env file in the Codex folder on this computer, and a paid API key in it could be used. Move or delete the file. The work then goes on by itself'
+    : /no answer/.test(reason)
+    ? 'Waiting: Astra does not answer. The internet may be down. The work then goes on by itself'
+    : /sign|not found/i.test(reason)
     ? 'Waiting: Codex has to be installed and signed in with ChatGPT on this computer. The work then goes on by itself'
     : 'Waiting until the ChatGPT plan can be used again. The work then goes on by itself'
 

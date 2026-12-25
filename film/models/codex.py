@@ -76,6 +76,10 @@ class SignedOut(Exception):
     """Codex cannot be used until the owner signs in with ChatGPT."""
 
 
+class NoAnswer(Exception):
+    """Nothing asked was answered: the internet is down, or Astra refuses the question."""
+
+
 class Point(BaseModel):
     x: float
     y: float
@@ -352,8 +356,15 @@ def _attempt(
 def ask[T: BaseModel](prompt: str, images: list[Path], schema: type[T]) -> T | None:
     """Astra's answer, or None after two failed tries.
 
-    Raises PlanLimit or SignedOut when trying again now cannot help.
+    Raises PlanLimit or SignedOut when trying again now cannot help, or when it could cost money.
     """
+    for home in {
+        Path.home() / ".codex",
+        Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"),
+    }:
+        # Codex reads it at every start, whatever _environment leaves out.
+        if (home / ".env").exists():
+            raise SignedOut(f"{home / '.env'} exists and could hold a paid API key")
     program = shutil.which("codex")  # codex.cmd on Windows
     if program is None:
         raise SignedOut("the codex program was not found")

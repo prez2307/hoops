@@ -42,4 +42,6 @@ test('what the work waits for', () => {
   expect(waitingFor('Codex says to sign in with ChatGPT again')).toMatch(/signed in with ChatGPT/)
   expect(waitingFor('the codex program was not found')).toMatch(/installed/)
   expect(waitingFor('the ChatGPT plan is used up')).toMatch(/plan can be used again/)
+  expect(waitingFor('Astra gives no answer')).toMatch(/internet/)
+  expect(waitingFor('/home/me/.codex/.env exists and could hold a paid API key')).toMatch(/\.env file/)
 })

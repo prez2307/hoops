@@ -1,6 +1,7 @@
 """A made-up game goes from a video to replays, through everything but the models."""
 
 import math
+import pickle
 import shutil
 import threading
 from collections import Counter
@@ -18,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from film import __main__ as command
 from film.api.app import create_app
-from film.models import codex
+from film.models import codex, prompts
 from film.pipeline import astra, checks, db, runner, steps, whole
 from film.pipeline.replay import Replay, browser_key, replay_key
 from film.pipeline.runner import Context, run_game
@@ -121,7 +122,7 @@ def asked_twice(fake: FakeAstra) -> list[Any]:
     return [one for one, times in Counter([*fake.asked, *fake.looked]).items() if times > 1]
 
 
-def test_from_video_to_replays(world: World) -> None:
+def test_from_video_to_replays(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.run()
     assert {run.state for run in world.runs().values()} == {"done"}
     assert world.store.exists(browser_key(world.game))
@@ -185,6 +186,54 @@ def test_from_video_to_replays(world: World) -> None:
     with Session(world.db) as session:
         named = session.scalars(select(db.Track).where(db.Track.player_id.is_not(None))).all()
         assert [(row.player_id, row.side) for row in named] == [(player, "home")]
+
+    # A changed prompt reaches the finished chunks, and only what it is about is asked.
+    words = prompts.log
+    monkeypatch.setattr(prompts, "log", lambda count: words(count) + "Take care.\n")
+    before = world.astra.count("PlayLog")
+    others, looked = len(world.astra.asked) - before, len(world.detector.at)
+    world.run()
+    assert world.astra.count("PlayLog") == before + 3
+    assert len(world.detector.at) == looked
+    assert len(world.astra.asked) - before - 3 == others
+
+
+def test_what_astra_did_not_answer_is_asked_at_the_next_start(world: World) -> None:
+    world.astra.dead = [(24.0, 70.0)]
+    world.astra.empty = {9}  # the looks from 9 s on
+    world.astra.silent = {"Checks"}
+    world.run()
+    assert {run.state for run in world.runs().values()} == {"done"}
+    assert world.runs()["anchors", 0].error and world.runs()["checks", -1].error
+    assert world.astra.count("Anchors") == 6 + 2  # one of them was tried three times
+    (play,) = world.replays()  # it can be watched
+    assert "needs_review" in {e.status for e in play.events}
+
+    world.astra.empty, world.astra.silent = set(), set()
+    before, looked = Counter(world.astra.asked), len(world.detector.at)
+    world.run()
+    new = Counter(world.astra.asked) - before
+    assert Counter(name for name, _ in new.elements())["Anchors"] == 1
+    assert not [run.error for run in world.runs().values() if run.error]
+    assert len(world.detector.at) == looked
+    (play,) = world.replays()
+    assert "needs_review" not in {e.status for e in play.events}
+
+
+def test_an_outage_ends(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "OUTAGE_WAIT", timedelta(seconds=0.1))
+    world.astra.dead = [(24.0, 70.0)]
+    world.astra.down_for = 3
+    reasons: list[str] = []
+
+    def watch(step: str, chunk: int | None, state: str) -> None:
+        if state == "waiting":
+            reasons.append(world.page()["reason"])
+
+    world.run(watch)
+    assert len(reasons) == 3 and "no answer" in reasons[0]
+    assert {run.state for run in world.runs().values()} == {"done"}
+    assert len(world.replays()) == 1
 
 
 def test_a_plan_limit_waits_and_carries_on(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,6 +383,60 @@ def test_play_before_a_failed_chunk_is_all_there_will_be() -> None:
     ]
 
 
+def test_court_frames_without_an_answer(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies: list[Any] = []
+
+    def find_marks(video: Path, times: list[float], read: Callable[..., Any]) -> dict[float, Any]:
+        for shade in range(5):
+            read(np.full((36, 64, 3), shade * 40, np.uint8))
+        return {}
+
+    monkeypatch.setattr(steps, "find_marks", find_marks)
+    monkeypatch.setattr(astra.codex, "ask", lambda *_: replies.pop(0))
+    world.store.put("plays", pickle.dumps(whole.Plays([(0.0, 70.0)], (64, 36), [])))
+    ctx = Context(world.store, world.db, world.game, inputs={"plays": {runner.WHOLE: "plays"}})
+    seen = codex.CourtPoints(points=[])
+
+    replies += [None] * 5
+    with pytest.raises(codex.NoAnswer):
+        steps._court(ctx)
+    assert len(replies) == 2  # three were enough to see that nothing comes
+    replies[:] = [seen, None, seen, seen, seen]
+    with pytest.raises(runner.Partial, match="answer: 1"):
+        steps._court(ctx)
+    replies[:] = [seen]
+    assert pickle.loads(steps._court(ctx)) == {} and not replies
+
+
+def said(t: float, kind: str, player: str | None = None) -> whole.Logged:
+    facts = {"to_player": None, "result": None, "value": None, "sure": True}
+    row = {"frame": 0, "type": kind, "team": "light", "player": player, **facts}
+    return whole.Logged(t, codex.LoggedEvent.model_validate(row))
+
+
+def test_an_event_at_a_chunk_edge_counts_once() -> None:
+    def joined(first: list[whole.Logged], second: list[whole.Logged]) -> list[tuple[float, str]]:
+        found = whole._one_log({0: first, 1: second}, 0.0)
+        return [(one.t, one.event.type) for one in found]
+
+    assert joined([said(29.67, "pass")], [said(30.0, "pass")]) == [(29.67, "pass")]
+    assert joined([said(30.3, "pass")], [said(30.0, "pass")]) == [(30.3, "pass")]
+    # Only the first saw it just after the edge. Further on, the second had the better view.
+    assert joined([said(30.3, "pass"), said(31.5, "steal")], []) == [(30.3, "pass")]
+    assert joined([said(29.0, "pass")], [said(30.0, "pass")]) == [(29.0, "pass"), (30.0, "pass")]
+    assert joined([said(29.8, "pass")], [said(30.0, "steal")]) == [(29.8, "pass"), (30.0, "steal")]
+
+
+def test_a_putback_at_a_chunk_edge_stays_two_shots() -> None:
+    first = [said(29.7, "shot"), said(30.2, "shot")]
+    assert [one.t for one in whole._one_log({0: first, 1: [said(30.2, "shot")]}, 0.0)] == [
+        29.7,
+        30.2,
+    ]
+    second = [said(30.0, "shot"), said(30.5, "shot")]
+    assert len(whole._one_log({0: [said(29.8, "shot")], 1: second}, 0.0)) == 2
+
+
 def test_only_the_event_without_an_answer_is_asked_about_again(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -349,7 +452,9 @@ def test_only_the_event_without_an_answer_is_asked_about_again(
     monkeypatch.setattr(astra.codex, "ask", ask)
     ctx = Context(world.store, world.db, world.game)
     makes = [lambda i=i: (f"event {i}", [bytes([i])] * (i + 1)) for i in range(3)]
-    first = checks._look(ctx, makes)
-    assert [answer is None for answer in first] == [False, True, False]
-    assert None not in checks._look(ctx, makes)
+    found: dict[int, codex.ShotCheck] = {}
+    checks._look(ctx, dict(enumerate(makes)), found)
+    assert set(found) == {0, 2}
+    checks._look(ctx, dict(enumerate(makes)), found)
+    assert set(found) == {0, 1, 2}
     assert sent == [6, 2]
