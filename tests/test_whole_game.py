@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from film import __main__ as command
 from film.api.app import create_app
 from film.models import codex, prompts
-from film.pipeline import astra, checks, db, runner, steps, whole
+from film.pipeline import astra, checks, db, runner, steps, waiting, whole
 from film.pipeline.replay import Replay, browser_key, replay_key
 from film.pipeline.runner import Context, run_game
 from film.pipeline.store import LocalStore
@@ -221,7 +221,7 @@ def test_what_astra_did_not_answer_is_asked_at_the_next_start(world: World) -> N
 
 
 def test_an_outage_ends(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(runner, "OUTAGE_WAIT", timedelta(seconds=0.1))
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.1))
     world.astra.dead = [(24.0, 70.0)]
     world.astra.down_for = 3
     reasons: list[str] = []
@@ -236,8 +236,47 @@ def test_an_outage_ends(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(world.replays()) == 1
 
 
+def test_a_last_question_without_an_answer_holds_no_play_back(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
+    world.astra.dead = [(0.0, 24.0)]
+    world.astra.log_until = 59.0
+    monkeypatch.setitem(runner.LANES, "astra", 1)  # so that it is the last one asked
+    with pytest.raises(SystemExit, match="log chunk 2"):
+        command.main(["run", str(world.game)], world.root / "data")
+    early = world.replays()
+    assert early and early[-1].end == 60.0
+    assert world.page()["reason"] == "Astra gives no answer"
+    assert world.astra.count("PlayLog") == 2 + 1 + 3  # the last ones after each of three waits
+
+    world.astra.log_until = math.inf
+    command.main(["run", str(world.game)], world.root / "data")
+    assert world.replays()[-1].end > 69
+    assert world.page()["state"] == "ready"
+
+
+def test_a_plan_limit_in_the_second_looks_shows_the_plays_first(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "SOON", timedelta(seconds=0.05))
+    world.astra.dead = [(24.0, 70.0)]
+    world.astra.checks_limit = made.limit(datetime.now(UTC))
+    shown: list[set[str]] = []
+
+    def watch(step: str, chunk: int | None, state: str) -> None:
+        if (step, state) == ("replay", "done"):
+            shown.append({e.status for play in world.replays() for e in play.events})
+
+    world.run(watch)
+    assert len(shown) == 2
+    assert "needs_review" in shown[0] and "needs_review" not in shown[1]
+    assert not asked_twice(world.astra)
+    assert not [run.error for run in world.runs().values() if run.error]
+
+
 def test_a_plan_limit_waits_and_carries_on(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(runner, "SOON", timedelta(seconds=0.2))
+    monkeypatch.setattr(waiting, "SOON", timedelta(seconds=0.2))
     world.astra.dead = [(24.0, 70.0)]
     world.astra.refuse = {3: made.limit(datetime.now(UTC)), 6: made.limit(datetime.now(UTC))}
     pages: list[dict[str, Any]] = []

@@ -82,7 +82,9 @@ def checks(ctx: Context) -> bytes:
     missing = len(asked) - len(found)
     if missing:
         # Asking all of them again at once is worth it only while something is answered.
-        raise Partial(result, f"events without an answer: {missing}", again=len(found) > 0)
+        raise Partial(
+            result, f"events without an answer: {missing}", again=len(found) > 0 and not ctx.shut
+        )
     return result
 
 
@@ -103,8 +105,8 @@ def _look(
         if known := astra.recall(ctx, "checks", question, ShotCheck):
             found[i] = known
     left = [i for i in questions if i not in found]
-    if not left:
-        return True
+    if not left or ctx.shut:
+        return None if left else True
     words = prompts.checks([(questions[i][0], len(questions[i][1])) for i in left])
     pictures = [picture for i in left for picture in questions[i][1]]
     reply = astra.send(ctx, "checks", (words, pictures), Checks)

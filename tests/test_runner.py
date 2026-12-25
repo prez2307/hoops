@@ -19,8 +19,9 @@ from alembic.migration import MigrationContext
 from sqlalchemy import Engine, delete, select, text
 from sqlalchemy.orm import Session
 
+from film import __main__ as command
 from film.models.codex import NoAnswer, PlanLimit, SignedOut
-from film.pipeline import runner
+from film.pipeline import runner, waiting
 from film.pipeline.db import Base, Event, Fix, Game, Run, Team, fix_event, open_db
 from film.pipeline.runner import CHUNK_S, OVERLAP_S, Context, Partial, Step, run_game
 from film.pipeline.store import LocalStore
@@ -215,8 +216,8 @@ def test_astra_is_waited_for_beside_detection(game: int, ctx: Context) -> None:
 def test_waiting_for_astra_is_not_a_failure(
     game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch, problem: Exception
 ) -> None:
-    monkeypatch.setattr(runner, "SOON", timedelta(seconds=0.05))
-    monkeypatch.setattr(runner, "PLAN_WAIT", timedelta(seconds=0.05))
+    monkeypatch.setattr(waiting, "SOON", timedelta(seconds=0.05))
+    monkeypatch.setattr(waiting, "PLAN_WAIT", timedelta(seconds=0.05))
     problems = [problem] * 5  # more than the tries a failure gets
     calls: list[int] = []
     seen: list[tuple[str | None, list[int]]] = []
@@ -242,8 +243,8 @@ def test_waiting_for_astra_is_not_a_failure(
 def test_refused_chunks_come_back_in_their_order(
     game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(runner, "SOON", timedelta(seconds=0.05))
-    monkeypatch.setattr(runner, "PLAN_WAIT", timedelta(seconds=0.5))
+    monkeypatch.setattr(waiting, "SOON", timedelta(seconds=0.05))
+    monkeypatch.setattr(waiting, "PLAN_WAIT", timedelta(seconds=0.5))
     calls: list[int] = []
 
     def camera(c: Context) -> bytes:
@@ -257,7 +258,7 @@ def test_refused_chunks_come_back_in_their_order(
 
 
 def test_an_outage_is_waited_out(game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(runner, "OUTAGE_WAIT", timedelta(seconds=0.1))
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.1))
     lock = threading.Lock()
     now: list[int] = []  # asking at this moment
     most: list[int] = []  # the most at once, for each request
@@ -267,7 +268,7 @@ def test_an_outage_is_waited_out(game: int, ctx: Context, monkeypatch: pytest.Mo
         with lock:
             now.append(1)
             most.append(len(now))
-            down = len(most) <= 7
+            down = len(most) <= 6
         time.sleep(0.02)
         with lock:
             now.pop()
@@ -286,14 +287,14 @@ def test_an_outage_is_waited_out(game: int, ctx: Context, monkeypatch: pytest.Mo
     assert set(states(ctx, "log").values()) == {"done"}
     assert waits[0] == "Astra gives no answer"
     # Four at once found it down, then one at a time tried again, after waits that double.
-    assert most[4:8] == [1, 1, 1, 1]
-    assert time.monotonic() - began > 0.1 + 0.2 + 0.4 + 0.8
+    assert most[4:7] == [1, 1, 1]
+    assert time.monotonic() - began > 0.1 + 0.2 + 0.4
 
 
 def test_one_chunk_that_astra_never_answers_fails_alone(
     game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(runner, "OUTAGE_WAIT", timedelta(seconds=0.05))
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
     monkeypatch.setitem(runner.LANES, "astra", 1)
 
     def ask(c: Context) -> bytes:
@@ -304,6 +305,118 @@ def test_one_chunk_that_astra_never_answers_fails_alone(
 
     run_game(game, [Step("log", 1, (), True, ask, lane="astra")], ctx, noop)
     assert states(ctx, "log") == {0: "done", 1: "failed", 2: "done", 3: "done", 4: "done"}
+
+
+def test_after_an_outage_the_earliest_chunks_go_first(
+    game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
+    with Session(ctx.db) as session, session.begin():
+        session.get_one(Game, game).duration_s = 30.0 * 20
+    asked: list[int] = []
+    answered: list[int] = []
+
+    def ask(c: Context) -> bytes:
+        asked.append(c.chunk or 0)
+        if len(asked) <= 4:
+            time.sleep(0.05)
+            raise NoAnswer("Astra gives no answer")
+        time.sleep(0.02)
+        answered.append(c.chunk or 0)
+        c.answered.set()
+        return b""
+
+    run_game(game, [Step("log", 1, (), True, ask, lane="astra")], ctx, noop)
+    assert sorted(answered) == list(range(20))
+    assert max(answered.index(chunk) for chunk in range(4)) < 8
+
+
+def test_a_game_without_answers_steps_aside_and_comes_back(
+    game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
+    monkeypatch.setattr(waiting, "LONGEST_OUTAGE_WAIT", timedelta(seconds=0.5))
+    monkeypatch.setattr(runner, "FIRST_PLAYS", 9)
+    second = add_game(ctx.db, start_s=0.0, duration_s=30.0)
+    down = True
+    asked: list[tuple[int, int | None]] = []
+    shown: list[tuple[int, list[int], int]] = []  # game, its chunks, and requests by then
+    ended = {game: threading.Event(), second: threading.Event()}
+    page: list[tuple[str, str | None]] = []
+
+    def ask(c: Context) -> bytes:
+        asked.append((c.game_id, c.chunk))
+        if c.game_id == game and c.chunk in (3, 4) and down:
+            time.sleep(0.3)  # until the others have their answers
+            raise NoAnswer("Astra gives no answer")
+        c.answered.set()
+        return b""
+
+    def tail(c: Context) -> bytes:
+        shown.append((c.game_id, sorted(c.read_chunks("log")), len(asked)))
+        if len(shown) == 1:
+            assert c.settled == {0, 1, 2, 3, 4}  # it does not wait for the last ones
+        if c.game_id == second or len(c.read_chunks("log")) == 5:
+            with Session(ctx.db) as session:
+                rows = session.scalars(select(Run).where(Run.game_id == game, Run.chunk == 4))
+                page.extend((row.state, row.error) for row in rows)
+            ended[c.game_id].set()
+        return b""
+
+    steps = [Step("log", 1, (), True, ask, lane="astra"), whole("game", ("log",), tail)]
+    monkeypatch.setattr(command, "STEPS", steps)
+    start = command._worker(ctx)
+    start(game)
+    start(second)
+    assert ended[second].wait(30)
+    assert page[0] == ("waiting", "Astra gives no answer")  # the page keeps saying so
+    assert shown[0][:2] == (game, [0, 1, 2]) and shown[0][2] == 5  # before the first wait
+    turn = asked.index((second, 0))
+    # Two found it down, then one request after each of three waits.
+    assert len([one for one in asked[:turn] if one[1] in (3, 4)]) == 2 + 3
+    time.sleep(2.5)
+    down = False
+    assert ended[game].wait(30)  # by itself
+    later = [one for one in asked[turn + 1 :]]
+    assert 3 <= len(later) <= 9  # one request each time, and then the two that were open
+    assert len([one for one in shown if one[0] == game]) == 2
+    # They took turns, so that one question alone cannot keep the others from being asked.
+    assert later[0] != later[1]
+
+
+def test_a_used_up_plan_shows_what_is_finished(
+    game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "PLAN_WAIT", timedelta(seconds=0.05))
+    monkeypatch.setitem(runner.LANES, "astra", 1)
+    asked: list[int] = []
+    shown: list[tuple[list[int], bool]] = []
+    back = False
+
+    def ask(c: Context) -> bytes:
+        if c.chunk in (2, 3, 4) and not back:
+            raise PlanLimit("used up")
+        asked.append(c.chunk or 0)
+        return b""
+
+    def check(c: Context) -> bytes:
+        nonlocal back
+        shown.append((sorted(c.read_chunks("log")), c.shut))
+        if c.shut:
+            back = True
+            raise Partial(b"some", "events without an answer: 3", again=False)
+        return b"all"
+
+    steps = [
+        Step("log", 1, (), True, ask, lane="astra"),
+        Step("checks", 1, ("log",), False, check, lane="astra"),
+    ]
+    run_game(game, steps, ctx, noop)
+    assert shown[0] == ([0, 1], True)
+    assert shown[-1] == ([0, 1, 2, 3, 4], False)
+    assert sorted(asked) == [0, 1, 2, 3, 4]
+    with Session(ctx.db) as session:
+        assert not session.scalars(select(Run).where(Run.error.is_not(None))).all()
 
 
 def test_missing_answers_are_asked_for_at_the_next_start(game: int, ctx: Context) -> None:

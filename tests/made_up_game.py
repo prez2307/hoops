@@ -193,6 +193,8 @@ class FakeAstra:
         self.refuse: dict[int, Exception] = {}  # by how many questions came before
         self.silent: set[str] = set()  # what gets no answer
         self.down_for = 0  # questions still to go without an answer
+        self.log_until = math.inf  # stretches that begin later are not written down
+        self.checks_limit: Exception | None = None  # raised once
         self.empty: set[int] = set()  # which looks, by their first moment, come back empty
 
     def ask(self, prompt: str, images: list[Path], schema: type[BaseModel]) -> Any:
@@ -201,6 +203,9 @@ class FakeAstra:
             if problem:
                 raise problem
             facts = prompt.encode() + b"".join(image.read_bytes() for image in images)
+            if schema.__name__ == "Checks" and self.checks_limit:
+                problem, self.checks_limit = self.checks_limit, None
+                raise problem
             if self.down_for:
                 self.down_for -= 1
                 return None
@@ -209,6 +214,8 @@ class FakeAstra:
             return None
         pictures = [np.asarray(cv2.imread(str(image)), np.uint8) for image in images]
         answer, times = getattr(self, schema.__name__)(prompt, pictures)
+        if schema.__name__ == "PlayLog" and times[0] >= self.log_until:
+            return None
         with self.lock:
             self.seen += [(schema.__name__, t) for t in times]
         return schema.model_validate(answer)

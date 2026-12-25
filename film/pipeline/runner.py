@@ -11,7 +11,8 @@ at the end. That is how the first plays show up while the rest is still being wo
 A chunk that fails three times is skipped by the chunked steps that need it, whole-game steps run
 on the chunks that exist, and the game finishes. The next run tries it again. A used-up plan, a
 missing sign-in or no answer to anything is not a failure: what asks Astra waits, and the rest goes
-on.
+on. When nothing else is left, whole-game steps show what is finished. When Astra still answers
+nothing after some waits, the game steps aside for another (`Unanswered`).
 """
 
 import hashlib
@@ -24,7 +25,6 @@ import traceback
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session
 from film.models.codex import NoAnswer, PlanLimit, SignedOut
 from film.pipeline.db import Game, Run, save_events
 from film.pipeline.store import Store
+from film.pipeline.waiting import Refusal, Task, Waiting
 from film.vision.video import probe
 
 CHUNK_S = 30.0
@@ -41,9 +42,6 @@ OVERLAP_S = 2.0
 TRIES = 3
 WHOLE = -1  # the "chunk" of a whole-game step
 FIRST_PLAYS, MORE_PLAYS = 3, 20  # finished chunks before whole-game steps run, and run again
-PLAN_WAIT = timedelta(minutes=15)  # when Codex does not say when the plan is back
-SOON = timedelta(minutes=1)  # between looks for a sign-in, and the least wait for the plan
-OUTAGE_WAIT, LONGEST_OUTAGE_WAIT = timedelta(minutes=5), timedelta(hours=1)  # it doubles
 
 Lane = Literal["local", "detect", "copy", "astra"]
 # How many steps each lane works on at once. Detection cannot share the graphics card with itself.
@@ -68,6 +66,7 @@ class Context:
     settled: frozenset[int] = frozenset()
     answered: threading.Event = field(default_factory=threading.Event)  # set by every answer
     careful: bool = False  # Astra may be out of reach: ask one question, then the rest
+    shut: bool = False  # Astra cannot be asked now: use the answers there are
 
     def read(self, step: str, chunk: int | None = None) -> bytes:
         """A needed step's result: the whole-game one, or the one for this chunk or the given one."""
@@ -108,6 +107,16 @@ class Partial(Exception):
         self.result, self.again = result, again
 
 
+class Unanswered(Exception):
+    """Astra has answered nothing for some time, and there is nothing else to do. Run the game
+    again later, giving back `refused`."""
+
+    def __init__(self, refused: tuple[Task, ...]) -> None:
+        names = (step if chunk == WHOLE else f"{step} chunk {chunk}" for step, chunk in refused)
+        super().__init__(f"Astra gives no answer to: {', '.join(names)}")
+        self.refused = refused
+
+
 Progress = Callable[[str, int | None, str], None]  # step, chunk, done/failed/skipped/waiting
 
 
@@ -117,18 +126,17 @@ def run_game(
     ctx: Context,
     on_progress: Progress,
     span: tuple[float, float] | None = None,
+    refused: tuple[Task, ...] = (),
 ) -> None:
     """Steps must be listed after everything they need. With a span, in video time, only the
-    chunks that touch it are worked on; whole-game steps also use what other chunks have saved."""
+    chunks that touch it are worked on; whole-game steps also use what other chunks have saved.
+    `refused` is from the Unanswered of the time before: then one question is tried first."""
     seen: set[str] = set()
     for step in steps:
         if step.name in seen or not set(step.needs) <= seen:
             raise ValueError(f"Step {step.name!r} is repeated or listed before what it needs")
         seen.add(step.name)
-    _Job(game_id, steps, ctx, on_progress, span).run()
-
-
-Task = tuple[str, int]  # step and chunk
+    _Job(game_id, steps, ctx, on_progress, span, refused).run()
 
 
 @dataclass
@@ -151,6 +159,7 @@ class _Job:
         ctx: Context,
         on_progress: Progress,
         span: tuple[float, float] | None,
+        refused: tuple[Task, ...],
     ):
         self.on_progress = on_progress
         self.steps = {step.name: step for step in steps}
@@ -179,17 +188,15 @@ class _Job:
         # done, failed or skipped, or absent for a chunk outside the span with nothing saved
         self.state: dict[Task, str] = {}
         self.finished: list[int] = []  # the chunks whole-game steps are to use
+        self.settled: list[int] = []  # and those with what they need not wait for
         self.ready: dict[Task, _Work] = {}
         self.busy: Counter[Lane] = Counter()
         self.results: queue.SimpleQueue[tuple[_Work, str | BaseException]] = queue.SimpleQueue()
         self.order: dict[Task, int] = {}  # the place of each task in the list of work
-        self.hold: datetime | None = None  # until when Astra is left alone
-        self.held: set[Task] = set()  # refused, and still to be done
-        self.asking: set[Task] = set()  # at work, and likely to ask Astra
-        self.quiet = False  # nothing has been answered since a step had no answer at all
-        self.outages = 0  # waits in a row for that
-        self.mute: set[Task] = set()  # had no answer at all
-        # What the last replays were made from. Fewer chunks would take plays away again.
+        self.astra = Waiting(self.ctx.answered, refused)
+        self.shut = False  # whole-game steps are to do without Astra
+        self.owed = False  # and then again with it
+        # What the last replays were made from. Without one of them its plays would go away again.
         self.shown_key = f"games/{game_id}/shown.json"
         there = ctx.store.exists(self.shown_key)
         self.shown = set(json.loads(ctx.store.get(self.shown_key))) if there else set()
@@ -201,43 +208,65 @@ class _Job:
         todo = [(name, WHOLE) for name in early] + [(n, c) for c in self.chunks for n in chunked]
         late = [(name, WHOLE) for name in self.late]
         self.order = {task: i for i, task in enumerate([*late, *todo])}
-        used: list[int] | None = None
+        ran: tuple[list[int], bool] | None = None  # whole-game steps: on what, and if shut
         next_plays = FIRST_PLAYS
         while True:
-            # A step that Astra did not answer lets the others try first. It may be the question.
             todo = [task for task in sorted(todo, key=self.place) if not self.start(task)]
             working = self.busy.total() > 0
-            if not any((name, WHOLE) in todo for name in self.late) and not any(
-                (name, WHOLE) in self.ready for name in self.late
-            ):
-                finished = self.in_a_row(chunked)
-                last = not todo and not working and finished != used
-                more = len(finished) >= next_plays and self.shown <= set(finished)
-                if self.late and (last or more):
-                    self.finished = used = finished
-                    next_plays = len(finished) + MORE_PLAYS
-                    for name in self.late:
-                        self.state.pop((name, WHOLE), None)
-                    todo += late
-                    continue
-            if not todo and not working:
+            stuck = bool(todo) and not working  # all that is left has to wait
+            finished, settled = self.done(chunked, stuck)
+            if stuck:
+                new = self.used(finished) - self.shown
+                go = bool(new) and self.shown <= set(finished) and ran != (finished, True)
+            elif any(task in todo or task in self.ready for task in late):
+                go = False
+            elif todo or working:
+                go = len(finished) >= next_plays and self.shown <= set(finished)
+            else:
+                go = ran is None or finished != ran[0]
+                if self.owed:
+                    self.owed, go = False, True
+            if late and go:
+                self.finished, self.settled, self.shut = finished, settled, stuck
+                ran = finished, stuck
+                next_plays = len(finished) + MORE_PLAYS
+                for task in late:
+                    self.state.pop(task, None)
+                    self.ready.pop(task, None)
+                todo = [task for task in todo if task not in late] + late
+            elif stuck and self.astra.given_up():
+                raise Unanswered(tuple(self.astra.silent()))
+            elif todo or working:
+                self.wait(todo)
+            else:
                 return
-            self.wait(todo)
 
     def place(self, task: Task) -> tuple[bool, int]:
-        return task in self.mute, self.order[task]
+        """While nothing is answered, what was refused last goes last: it may be the question."""
+        silent = self.astra.silent() if self.astra.quiet else []
+        if task in silent:
+            return True, silent.index(task)
+        return False, self.order[task]
 
-    def in_a_row(self, chunked: list[str]) -> list[int]:
-        """The finished chunks before the first one still to come. One after that could show a
-        possession that began in the gap. Chunks outside the span are not to come."""
-        out = []
+    def done(self, chunked: list[str], gaps: bool) -> tuple[list[int], list[int]]:
+        """The finished chunks, and those with the ones that are taken as missing. Without gaps,
+        up to the first one still to come: one after that could show a possession that began
+        before it. Chunks outside the span are not to come."""
+        finished, settled = [], []
         for chunk in self.chunks:
             states = [self.state.get((name, chunk)) for name in chunked]
-            if None in states:
+            if None in states and not gaps:
                 break
             if "absent" not in states:
-                out.append(chunk)
-        return out
+                settled.append(chunk)
+                if None not in states:
+                    finished.append(chunk)
+        return finished, settled
+
+    def used(self, finished: list[int]) -> set[int]:
+        """The chunks among these that whole-game steps have something from."""
+        needs = {name for late in self.late for name in self.steps[late].needs}
+        return {chunk for chunk in finished if any((name, chunk) in self.keys for name in needs)}
 
     def start(self, task: Task) -> bool:
         """Settle a task that needs no work, or start it if it can go now. False: not yet."""
@@ -253,16 +282,17 @@ class _Job:
             if work is None:
                 return True
             self.ready[task] = work
-        asks = step.lane == "astra" or task in self.held
-        if asks and (self.hold or (self.quiet and self.asking)):
+        shut = self.shut and name in self.late
+        asks = (step.lane == "astra" or task in self.astra.held) and not shut
+        if asks and not self.astra.may_ask():
             return False
         if self.busy[step.lane] >= LANES[step.lane]:
             return False
         self.busy[step.lane] += 1
         if asks:
-            self.asking.add(task)
+            self.astra.asking.add(task)
         work = self.ready[task]
-        work.ctx = replace(work.ctx, careful=self.quiet)
+        work.ctx = replace(work.ctx, careful=self.astra.quiet, shut=shut)
         # Daemons: a stop must not wait minutes for what is in hand. It is redone.
         threading.Thread(target=self.work, args=(work,), name=f"film-{name}", daemon=True).start()
         return True
@@ -282,24 +312,19 @@ class _Job:
             # count the time.
             try:
                 work, outcome = self.results.get(timeout=1.0)
+                break
             except queue.Empty:
-                if self.hear():
+                if self.astra.over():
                     return
-                if self.hold and datetime.now(UTC) >= self.hold:
-                    self.hold = None
-                    return
-                continue
-            break
-        self.hear()
+        self.astra.over()
         task = work.step.name, work.chunk
         self.busy[work.step.lane] -= 1
-        self.asking.discard(task)
-        if isinstance(outcome, NoAnswer) and task in self.mute and not self.quiet:
-            # Others have been answered since, so it is this question.
+        self.astra.asking.discard(task)
+        if isinstance(outcome, NoAnswer) and self.astra.at_fault(task):
             self.record(work, "failed", error="".join(traceback.format_exception(outcome)))
             self.settle(work, "failed")
-        elif isinstance(outcome, PlanLimit | SignedOut | NoAnswer):
-            self.refuse(task, outcome)
+        elif isinstance(outcome, Refusal):
+            self.astra.refuse(task, outcome)
             todo.append(task)
             self.tell(task, "waiting")
         elif isinstance(outcome, BaseException):
@@ -307,45 +332,22 @@ class _Job:
         else:
             self.settle(work, outcome)
 
-    def hear(self) -> bool:
-        """Whether an answer has just ended an outage."""
-        if not (self.quiet and self.ctx.answered.is_set()):
-            return False
-        self.quiet, self.outages, self.hold = False, 0, None
-        return True
-
-    def refuse(self, task: Task, why: PlanLimit | SignedOut | NoAnswer) -> None:
-        now = datetime.now(UTC)
-        self.held.add(task)
-        if isinstance(why, NoAnswer):
-            self.mute.add(task)
-            if self.hold is None:  # not one that was still at work when the wait began
-                self.hold = now + min(OUTAGE_WAIT * 2**self.outages, LONGEST_OUTAGE_WAIT)
-                self.outages += 1
-            self.quiet = True
-            self.ctx.answered.clear()
-            return
-        until = now + (PLAN_WAIT if isinstance(why, PlanLimit) else SOON)
-        if isinstance(why, PlanLimit) and why.retry_at:
-            # Codex names the minute, which may have begun already.
-            until = max(why.retry_at, now + SOON)
-        self.hold = until if self.quiet or not self.hold else max(until, self.hold)
-        self.quiet, self.outages = False, 0  # that was an answer of a kind
-
     def settle(self, work: _Work, state: str) -> None:
         task = work.step.name, work.chunk
         self.ready.pop(task, None)
-        self.held.discard(task)
-        self.mute.discard(task)
+        self.astra.held.pop(task, None)
         if state == "partial":
             # Its hash is of what there is, so that what needs it runs again when more comes.
             some = work.digest.encode() + self.ctx.store.get(work.key)
             self.hashes[task] = hashlib.sha256(some).hexdigest()[:32]
             state = "done"
+            self.owed = self.owed or (self.shut and work.step.name in self.late)
         self.state[task] = state
-        if state == "done" and self.late and task == (self.late[-1], WHOLE):
-            self.shown = set(self.finished)
-            self.ctx.store.put(self.shown_key, json.dumps(self.finished).encode())
+        if self.late and task == (self.late[-1], WHOLE):
+            self.shut = False
+            if state == "done":
+                self.shown = self.used(self.finished)
+                self.ctx.store.put(self.shown_key, json.dumps(sorted(self.shown)).encode())
         if state == "done":
             self.keys[task] = work.key
         else:
@@ -370,7 +372,7 @@ class _Job:
                 there &= set(self.finished)
             inputs[name] = {c: self.keys[name, c] for c in wanted if c in there}
             # When a missing chunk turns up, or turns out to have failed, they run again.
-            gone = {c: "failed" if c in self.finished else None for c in wanted}
+            gone = {c: "failed" if c in self.settled else None for c in wanted}
             if name not in step.partly:
                 hashes.append([self.hashes[name, c] if c in there else gone[c] for c in wanted])
         blocked = [name for name in step.needs if not inputs[name]]
@@ -437,7 +439,7 @@ class _Job:
                 start_s=self.start_s,
                 end_s=end,
                 inputs=inputs,
-                settled=frozenset(self.finished),
+                settled=frozenset(self.settled),
             )
         start = self.start_s + chunk * CHUNK_S
         # The overlap belongs to the next chunk, so nothing is logged twice.
