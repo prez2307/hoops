@@ -42,7 +42,6 @@ DOUBT_S = 0.5  # around an Astra mark that no path can reach
 
 PASS_SPEED = 30.0  # feet a second an ordinary pass covers
 TOP_SPEED = 60.0  # feet a second that no ball gets to or from the hands faster than
-RIM_R = 0.75  # feet
 NEAR_RIM = 6.0  # a throw coming down this close to a rim is a shot
 BREAK_COST = 20.0  # how much better two arcs must fit than one
 MAX_MISS = 9.0  # a find this many squared errors off counts no more: it may be a false one
@@ -803,16 +802,6 @@ def _bounced(seg: Segment, t: float) -> tuple[Point, float]:
     return (x, y, BALL_R + (3.5 - BALL_R) * rise), max(a.err_ft, b.err_ft)
 
 
-def _reaches(a: BallPoint, b: BallPoint, rim: Point) -> bool:
-    """Could the ball have touched this rim on its way from a to b?"""
-    if a.z is None or b.z is None:
-        return False
-    start, way = np.array([a.x, a.y, a.z]), np.array([b.x - a.x, b.y - a.y, b.z - a.z])
-    part = np.clip((np.array(rim) - start) @ way / max(way @ way, 1e-9), 0, 1)
-    off = float(np.linalg.norm(start + part * way - rim))
-    return off <= RIM_R + BALL_R + max(a.err_ft, b.err_ft)
-
-
 def ball_track(
     candidates: Mapping[float, list[Box]],
     anchors: Sequence[Anchor],
@@ -867,13 +856,16 @@ def ball_track(
                     points.append((t, px, py, False))
             hints = hint(seg.start), hint(seg.end)
             flown = fly(sorted(points), seg.start_at, seg.end_at, views, rate, hints)
-            for last, point in pairwise([flown[0], *flown]):
-                # From a rim on, only the path speaks for what the ball did, touch found or not.
-                guessed = guessed or any(_reaches(last, point, rim) for rim in rims.values())
+            for point in flown:
                 # The touch itself is as much a guess: the ball may have been above or below.
                 touched = seg.end_at and seg.end_at.kind in ("rim", "board")
                 if guessed or (touched and point.t == flown[-1].t):
                     point = replace(point, z=None, err_ft=max(point.err_ft, GUESS_FT), seen=False)
+                # One camera cannot tell a ball by the rim from one a few feet before or behind it.
+                if point.z is not None and any(
+                    math.dist((point.x, point.y, point.z), rim) <= NEAR_RIM for rim in rims.values()
+                ):
+                    point = replace(point, err_ft=max(point.err_ft, NEAR_RIM))
                 old = flights.get(point.t)
                 # Two flights share the touch between them; the surer one places it.
                 if old is None or point.err_ft < old.err_ft:

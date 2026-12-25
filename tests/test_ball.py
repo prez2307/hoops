@@ -396,7 +396,7 @@ def test_a_wide_airball_is_a_shot_and_not_a_steal(seed: int) -> None:
     assert "steal" not in [kind for kind, *_ in found]
 
 
-def test_an_airball_clear_of_the_rim_is_a_sure_miss() -> None:
+def test_an_airball_by_the_rim_is_left_to_astra() -> None:
     arc = thrown(HANDS, (7.5, 29.0, 10.0), 1.0, 2.1)
     down = next(t for t in np.arange(2.1, 4, 0.005) if arc(t)[2] <= 5.0)
     x, y, _ = arc(down)
@@ -408,42 +408,46 @@ def test_an_airball_clear_of_the_rim_is_a_sure_miss() -> None:
 
     for seed in range(4):
         play = Play(5.0, truth, spots, holder, (0.1, 1.6, 3.1, 4.6), 0.25, seed=seed)
-        assert play.events(play.run())[0] == ("shot", 1, "miss", True)
+        shot_event = play.events(play.run())[0]
+        assert shot_event[:2] == ("shot", 1)
+        assert shot_event[2:] in ((None, False), ("miss", False)), shot_event
 
 
-def quick_make(
-    spot: tuple[float, float], hand: Point, rim: float, end: Point, missed: float, seed: int
-) -> Play:
-    """In at `rim`, and in the hands of 3 under the net before it can fall to the floor."""
-    truth = pieces(
-        (1.0, still(*hand)),
-        (rim, thrown(hand, LEFT, 1.0, rim)),
-        (rim + 0.45, thrown(LEFT, end, rim, rim + 0.45)),
-        (9.0, still(*end)),
-    )
-    spots = SPOTS | {1: spot, 3: (end[0] + 0.7, end[1] + 0.5)}
+def quick_catch(seed: int) -> Play:
+    """A make from anywhere, in the hands of 3 at any height 0.1 to 0.6 s after the rim. He stands
+    in the camera's line; some finds are missing, and all of them for a while around the rim."""
+    rng = np.random.default_rng(seed)
+    turn, far = rng.uniform(-1.2, 0.9), rng.uniform(5, 26)
+    x, y = 5.25 + far * math.cos(turn), 25 + far * math.sin(turn)
+    hand = (x - 0.8 * math.cos(turn), y - 0.8 * math.sin(turn), rng.uniform(6.5, 8.5))
+    rim = 1.6 + 0.018 * far + rng.uniform(0, 0.2)
+    got = rim + rng.uniform(0.1, 0.6)
+    drop = thrown(LEFT, (*(LEFT[:2] + rng.normal(0, 0.3, 2)), 2.0), rim, rim + 0.6)
+    end = drop(got)
+    truth = pieces((1.0, still(*hand)), (rim, thrown(hand, LEFT, 1.0, rim)), (got, drop))
+    truth = pieces((got, truth), (9.0, still(end[0], end[1], max(end[2], 3.5))))
+    ray = np.array(LEFT[:2]) - CAM.position[:2]
+    beside = np.array(end[:2]) + rng.uniform(-3, 4) * ray / np.linalg.norm(ray)
+    spots = SPOTS | {1: (x, y), 3: (max(0.5, float(beside[0])), float(beside[1]))}
 
     def holder(t: float) -> int | None:
-        return 1 if t < 1 else 3 if t > rim + 0.45 else None
+        return 1 if t < 1 else 3 if t > got else None
 
-    return Play(5.0, truth, spots, holder, (0.1, 1.6, 3.1, 4.6), missed, seed=seed)
-
-
-def test_a_make_somebody_has_at_once_is_not_a_miss() -> None:
-    """He reaches the ball 0.2 s after the rim, so it looks like one flight into his hands."""
-    play = quick_make(
-        (13.19, 37.125), (12.752, 36.456, 7.944), 1.87004, (6.0207, 26.1219, 4.0), 0.2, seed=94
-    )
-    nothing_sure_but_a_shot(play)
-    assert play.events(play.run())[0][2] is None
+    missed = rng.uniform(0.1, 0.5)
+    play = Play(4.0, truth, spots, holder, (0.1, 1.6, 3.1), missed, seed=seed)
+    hidden = rim - rng.uniform(0, 0.15), rim + rng.uniform(0, 0.3)
+    for t in play.candidates:
+        if hidden[0] < t < hidden[1]:
+            play.candidates[t] = []
+    return play
 
 
-def test_a_make_read_off_an_inferred_rim_touch_has_no_result() -> None:
-    play = quick_make(
-        (26.7823, 38.2643), (26.1012, 37.8447, 7.1888), 2.06419, (6.5245, 24.3788, 4.0), 0.45, 15
-    )
-    nothing_sure_but_a_shot(play)
-    assert play.events(play.run())[0][2] is None
+def test_a_make_caught_soon_after_the_rim_never_has_a_sure_result() -> None:
+    # About 1 play in 1,300 went wrong before: 583 is one, and 601 if a flight may miss its end.
+    for seed in range(500, 650):
+        play = quick_catch(seed)
+        found = play.events(play.run())
+        assert not any(result and sure for _, _, result, sure in found), (seed, found)
 
 
 def test_astra_naming_a_holder_while_the_shot_flies_does_not_end_it() -> None:
