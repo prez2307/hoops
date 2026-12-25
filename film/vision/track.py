@@ -35,7 +35,7 @@ FAR_FT = 6.0  # this far apart on the court costs the full half
 MAX_COST = 0.75
 LOST_S = 1.0
 
-ANKLE_CONF = 0.3
+ANKLE_CONF = 0.5  # only ankles above this were shown to be accurate
 ANKLE_FT = 0.3  # an ankle is this far above the floor
 FOOT_PX = 4 / 1920  # how far off a foot is read, as a share of the picture's width
 NO_ANKLE_FT = 1.0
@@ -294,7 +294,8 @@ def _positions(track: int, finds: list[_Find], look: Views) -> list[Position]:
         up = any(find.ankles for find in known[a + 1 : b])
         for i in range(a + 1, b):
             x, y = _along(points[a], points[b], points[i].t)
-            err = max(points[a].err_ft, points[b].err_ft)
+            moved = math.dist((x, y), (points[i].x, points[i].y))
+            err = max(points[a].err_ft, points[b].err_ft) + moved
             points[i] = replace(points[i], x=x, y=y, err_ft=err, on_floor=not up)
     if not points or len(points) == len(finds):
         return points

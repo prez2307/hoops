@@ -1,28 +1,33 @@
 """Who is who. Astra's looks decide it; the local tracks only connect one look to the next.
 
 The order: `chain` the requests, `pull` the tracks onto the players, take `sides` and `numbers`
-from the same looks, `join` the players who left the picture and came back, then
+from the looks that `pull` returns, `join` the players who left the picture and came back, then
 `track.smooth` each finished path.
+
+Two things say that somebody is still the same person after he passed close to others: the local
+track, and Astra's id. Either can move to the wrong person there. A number Astra reads counts for
+more than its id, and where nothing settles it the player gets a new id: a missing name is better
+than a wrong one, and `join` can still put the pieces together by number.
 
 The rules for believing a number are ported from ClutchMetrics
 (https://github.com/raghav1210gupta/ClutchMetrics, model/jersey_numbers.py, decide_numbers, MIT,
-see THIRD_PARTY.md). Its split_swapped_tracks became the cutting in `pull`, by player id
-instead of by number.
+see THIRD_PARTY.md). Its split_swapped_tracks became the cutting in `pull`.
 """
 
 import math
 from bisect import bisect_left
-from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
+from itertools import chain as flat
+from itertools import combinations, pairwise
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from film.domain.types import Anchor, AnchorPoint, Position
 from film.vision.camera import View
-from film.vision.track import FILL_S, TOP_SPEED, Views, fill, floor_spot
+from film.vision.track import TOP_SPEED, Floats, Point, Views, fill, floor_spot
 
 GROUP = 4  # frames in one request
 STEP_S = 1.5
@@ -33,22 +38,26 @@ SAME_S = 0.02  # two looks this close in time are at one frame
 MARK = 11 / 1708
 SAME_PLACE = 0.035
 
+# How unlikely things are when two marks on one picture are compared, as log odds.
+NEW_PLAYER = 9.0
+OTHER_SIDE = 6.0
+OTHER_NUMBER = 3.0  # for each read, up to two
+CLEARLY = 5.0
+
 UNSURE = 0.5
-MISSED = 0.5  # a tracked person Astra did not mark: weaker than a mark, as it can miss one
-SWITCH = 0.75  # one sure look is enough to cut a track where a swap could happen, an unsure
-# one is not
-CLOSE_FT = 6.0  # tracks can only swap this near each other
-BREAK_S = 0.15  # or where a track missed frames
-SEVERAL = 3  # looks without a mark that make somebody not a player
+CLOSE_FT = 6.0  # tracks and ids can only change person this near somebody else
+BREAK_S = 0.15  # or a track where it missed frames
+OVERLAP_S = 0.3  # two tracks of one person may overlap this long
+BLIP_S = 3.0
+SETTLED = 2.0  # what must speak for two stretches being one person: track, id, number reads
+SEVERAL, SEVERAL_S = 3, 3.0  # looks, and their spread, without a mark that make him no player
 
 FRAME_S = 1 / 15  # how often a player nobody tracks gets a position
-LOST_FT = 4.0  # an unnamed piece this near a player's missing path is that player
 
 SIDES = {"light": "home", "dark": "away"}
-READS = 3  # agreeing reads needed without a roster
-ROSTER_READS = 2
+READS = 5  # agreeing reads needed without a roster, since Astra repeats a misread
+ROSTER_READS = 3
 MARGIN = 2.0  # times the votes of the runner-up
-SHARE = 0.4  # of all reads, so that a few lucky ones do not beat many off the roster
 
 
 def anchor_times(
@@ -70,16 +79,28 @@ def anchor_times(
     return [times[i : i + GROUP] for i in range(0, len(times) - 1, GROUP - 1)]
 
 
+# --- Votes
+
+
+def _votes(points: Iterable[AnchorPoint], what: str) -> dict[str, float]:
+    """Astra's reads of a side or a number; an unsure one counts half."""
+    votes: dict[str, float] = defaultdict(float)
+    for p in points:
+        value = getattr(p, what)
+        if value and (what == "side" or value.isdecimal()):
+            votes[value] += 1 if p.sure else UNSURE
+    return votes
+
+
+def _winner(votes: Mapping[str, float]) -> tuple[str, float] | None:
+    """What was read MARGIN times as often as anything else, and how often."""
+    ranked = sorted(votes.items(), key=lambda item: -item[1])
+    if not ranked or (len(ranked) > 1 and ranked[0][1] < MARGIN * ranked[1][1]):
+        return None
+    return ranked[0]
+
+
 # --- One set of ids
-
-
-def _same_player(a: AnchorPoint, b: AnchorPoint, gate: float) -> float:
-    """How unlike two marks on one picture are, in pixels; infinite when too far apart."""
-    apart = math.dist(a.px, b.px)
-    if apart > gate:
-        return math.inf
-    numbers = a.number and b.number and a.number != b.number
-    return apart + gate / 2 * ((a.side != b.side) + bool(numbers))
 
 
 def _pairs(cost: list[list[float]]) -> list[tuple[int, int]]:
@@ -93,27 +114,84 @@ def _pairs(cost: list[list[float]]) -> list[tuple[int, int]]:
     ]
 
 
-def _agreed(a: Anchor, b: Anchor) -> Anchor:
+def _clear_pairs(cost: list[list[float]]) -> list[tuple[int, int]]:
+    """The likeliest pairing of two readings of one picture, only where every pairing without
+    that pair is clearly less likely. Anybody may also be new."""
+    if not cost or not cost[0]:
+        return []
+    a, b = len(cost), len(cost[0])
+    table = np.full((a + b, a + b), 1e6)
+    table[:a, :b] = cost
+    table[range(a), range(b, a + b)] = NEW_PLAYER / 2
+    table[range(a, a + b), range(b)] = NEW_PLAYER / 2
+    table[a:, b:] = 0
+    rows, columns = linear_sum_assignment(table)
+    best = table[rows, columns].sum()
+    out = []
+    for i, j in zip(rows, columns, strict=True):
+        if i < a and j < b:
+            without = table.copy()
+            without[i, j] = 1e6
+            if without[linear_sum_assignment(without)].sum() - best >= CLEARLY:
+                out.append((int(i), int(j)))
+    return out
+
+
+def _same_ids(before: list[Anchor], group: list[Anchor], width: int) -> dict[str, str]:
+    """The ids of `group` that are clearly somebody of `before`, by the frames they share."""
+
+    def reads(looks: list[Anchor], name: str, what: str) -> tuple[str, float] | None:
+        return _winner(_votes((p for a in looks for p in a.players if p.id == name), what))
+
+    def unlike(p: AnchorPoint, q: AnchorPoint) -> float:
+        # Both marks are off, each by MARK.
+        cost = (math.dist(p.px, q.px) / (MARK * width)) ** 2 / 2
+        one, two = reads(before, p.id, "side"), reads(group, q.id, "side")
+        if one and two and one[0] != two[0]:
+            cost += OTHER_SIDE
+        one, two = reads(before, p.id, "number"), reads(group, q.id, "number")
+        if one and two:
+            weight = OTHER_NUMBER * min(one[1], two[1], 2)
+            cost += -weight if one[0] == two[0] else weight
+        return cost
+
+    names: dict[str, str] = {}
+    for a in before:
+        for b in group:
+            if abs(a.t - b.t) <= SAME_S:
+                cost = [[unlike(p, q) for q in b.players] for p in a.players]
+                for i, j in _clear_pairs(cost):
+                    if a.players[i].id not in names.values():
+                        names.setdefault(b.players[j].id, a.players[i].id)
+    return names
+
+
+def _agreed(a: Anchor, b: Anchor, width: int) -> Anchor:
     """Two readings of one picture, with the ids already the same. It stays one look."""
     other = {p.id: p for p in b.players}
     players = [
         replace(p, number=p.number or other[p.id].number) if p.id in other else p for p in a.players
     ]
     known = {p.id for p in a.players}
-    holders = {h for h in (a.holder, b.holder) if h}
-    return Anchor(
-        a.t,
-        players + [p for p in b.players if p.id not in known],
-        a.ball or b.ball,
-        holders.pop() if len(holders) == 1 else None,
-    )
+    # Somebody new who stands where a player was already marked is most likely that player.
+    apart = SAME_PLACE * width
+    players += [
+        p
+        for p in b.players
+        if p.id not in known
+        and all(q.id in other or math.dist(p.px, q.px) > apart for q in a.players)
+    ]
+    here = {p.id for p in players}
+    holders = {h for h in (a.holder, b.holder) if h in here}
+    holder = holders.pop() if len(holders) == 1 and b.holder in (None, *here) else None
+    return Anchor(a.t, players, a.ball or b.ball, holder)
 
 
 def chain(groups: list[list[Anchor]], width: int = 1920) -> list[Anchor]:
     """One set of ids across requests, matched on the frame each shares with the one before.
 
-    `width` is the picture's, in the pixels of the marks. A player who is not found on the
-    shared frame gets a new id; `pull` and `join` may still connect him.
+    `width` is the picture's, in the pixels of the marks. Who is not clearly the same player
+    gets a new id: `pull` and `join` can still connect him, but nothing undoes a wrong match.
     """
     out: list[Anchor] = []
     for n, group in enumerate(groups):
@@ -122,29 +200,20 @@ def chain(groups: list[list[Anchor]], width: int = 1920) -> list[Anchor]:
             replace(a, players=list({p.id: p for p in reversed(a.players)}.values())[::-1])
             for a in sorted(group, key=lambda a: a.t)
         ]
-        names: dict[str, str] = {}
-        shared = [(a, b) for a in out for b in looks if abs(a.t - b.t) <= SAME_S]
-        for a, b in shared:
-            gate = SAME_PLACE * width
-            cost = [[_same_player(p, q, gate) for q in b.players] for p in a.players]
-            for i, j in _pairs(cost):
-                if a.players[i].id not in names.values():
-                    names.setdefault(b.players[j].id, a.players[i].id)
-
-        def name(raw: str, n: int = n, names: dict[str, str] = names) -> str:
-            return names.get(raw, f"{n}:{raw}" if n else raw)
-
+        same = _same_ids(out, looks, width)
+        ids = {p.id for a in looks for p in a.players} | {a.holder for a in looks if a.holder}
+        names = {i: same.get(i, f"{n}:{i}" if n else i) for i in ids}
         for look in looks:
             renamed = replace(
                 look,
-                players=[replace(p, id=name(p.id)) for p in look.players],
-                holder=name(look.holder) if look.holder else None,
+                players=[replace(p, id=names[p.id]) for p in look.players],
+                holder=names[look.holder] if look.holder else None,
             )
-            same = next((i for i, a in enumerate(out) if abs(a.t - look.t) <= SAME_S), None)
-            if same is None:
+            old = next((i for i, a in enumerate(out) if abs(a.t - look.t) <= SAME_S), None)
+            if old is None:
                 out.append(renamed)
             else:
-                out[same] = _agreed(out[same], renamed)
+                out[old] = _agreed(out[old], renamed, width)
         out.sort(key=lambda a: a.t)
     return out
 
@@ -152,26 +221,50 @@ def chain(groups: list[list[Anchor]], width: int = 1920) -> list[Anchor]:
 # --- Tracks onto players
 
 
-@dataclass
-class _Read:
-    """What one look says about one track. name is None when Astra marked others, not him."""
+@dataclass(eq=False)
+class _Mark:
+    """One player in one look."""
 
     look: int
     t: float
-    name: str | None
+    point: AnchorPoint
+    spot: Point | None  # on the court
+    near: set[int]  # tracks that may be his
+    track: int | None = None  # the likeliest of them
+    clear: bool = False  # whether it can be no other
+
+
+@dataclass(eq=False)
+class _Span:
+    """A stretch of a track in which it cannot have changed person. From look to look, or to
+    the end of the track."""
+
+    track: int
+    start: float
+    end: float
+    marks: list[_Mark] = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class _Person:
+    spans: list[_Span]
+    marks: list[_Mark]
+
+    def read(self, what: str) -> tuple[str, float] | None:
+        return _winner(_votes((mark.point for mark in self.marks), what))
+
+
+@dataclass(frozen=True)
+class _Link:
+    """Something that says two marks are of one person."""
+
+    first: _Mark
+    second: _Mark
+    kind: str  # track or id
     weight: float
 
 
-@dataclass
-class _Piece:
-    """The part of a track that is one person."""
-
-    name: str | None
-    points: list[Position]
-    reads: list[_Read] = field(default_factory=list)
-
-
-def _foot_at(points: list[Position], t: float) -> tuple[float, float] | None:
+def _foot_at(points: list[Position], t: float) -> Point | None:
     """Where the track's feet are in the picture at t; None when it is not followed then."""
     after = bisect_left(points, t, key=lambda p: p.t)
     if after < len(points) and points[after].t == t:
@@ -185,180 +278,236 @@ def _foot_at(points: list[Position], t: float) -> tuple[float, float] | None:
     return a.img[0] + share * (b.img[0] - a.img[0]), a.img[1] + share * (b.img[1] - a.img[1])
 
 
-def _read_looks(
-    tracks: Mapping[int, list[Position]], looks: list[Anchor], width: int
-) -> tuple[dict[int, list[_Read]], dict[tuple[int, str], int]]:
-    """Every look's say on every track, and which track each mark fell on."""
-    reads: dict[int, list[_Read]] = {track: [] for track in tracks}
-    marked: dict[tuple[int, str], int] = {}
-    for n, look in enumerate(looks):
-        feet = {i: foot for i, points in tracks.items() if (foot := _foot_at(points, look.t))}
-        here = list(feet)
-        cost = [[math.dist(p.px, feet[i]) for i in here] for p in look.players]
-        gate = SAME_PLACE * width
-        found = _pairs([[c if c <= gate else math.inf for c in row] for row in cost])
-        names = {}
-        for i, j in found:
-            point = look.players[i]
-            others = [c for k, c in enumerate(cost[i]) if k != j]
-            # Where two people stand closer than Astra can point, a mark says less.
-            clear = min(others, default=math.inf) - cost[i][j] > MARK * width
-            names[here[j]] = (point.id, 1.0 if point.sure and clear else UNSURE)
-            marked[n, point.id] = here[j]
-        for track in here:
-            name, weight = names.get(track, (None, MISSED))
-            reads[track].append(_Read(n, look.t, name, weight))
-    return reads, marked
+def _place_marks(
+    look: int, anchor: Anchor, feet: Mapping[int, Point], views: Views, width: int
+) -> list[_Mark]:
+    """The marks of one look, each with the track it is on."""
+    here = list(feet)
+    gate = SAME_PLACE * width
+    far = [[math.dist(p.px, feet[i]) for i in here] for p in anchor.players]
+    marks = []
+    for p, row in zip(anchor.players, far, strict=True):
+        spot = floor_spot(views.at(anchor.t), p.px, MARK)
+        near = {i for i, d in zip(here, row, strict=True) if d <= gate}
+        marks.append(_Mark(look, anchor.t, p, spot[0] if spot else None, near))
+    for i, j in _pairs([[d if d <= gate else math.inf for d in row] for row in far]):
+        others = [d for k, d in enumerate(far[i]) if k != j]
+        others += [row[j] for k, row in enumerate(far) if k != i]
+        mark = marks[i]
+        mark.track = here[j]
+        mark.clear = (
+            far[i][j] < 3 * MARK * width
+            and min(others, default=math.inf) - far[i][j] > 2 * MARK * width
+        )
+        # Where people stand closer than Astra can point, what it says may be of the other one.
+        mark.point = replace(mark.point, sure=mark.point.sure and mark.clear)
+    return marks
 
 
-class _Swaps:
+class _Tracks:
     """Where a track may have moved onto another person: close to another track, or at a gap."""
 
     def __init__(self, tracks: Mapping[int, list[Position]]) -> None:
+        self.points = tracks
         self.paths = {
-            i: np.array([(p.t, p.x, p.y) for p in points]) for i, points in tracks.items()
+            i: np.array([(p.t, p.x, p.y, p.err_ft) for p in points]) for i, points in tracks.items()
         }
 
     def moment(
-        self, track: int, start: float, end: float, first: Sequence[int] = ()
+        self, track: int, start: float, end: float, first: Collection[int] = ()
     ) -> float | None:
         """The likeliest time, trying the tracks in `first` before the others."""
         path = self.paths[track]
         path = path[(path[:, 0] >= start) & (path[:, 0] <= end)]
         if len(path) < 2:
             return (start + end) / 2
-        for others in (first, [i for i in self.paths if i != track]):
+        for others in (first, self.paths):
             best = (CLOSE_FT, math.nan)
             for i in others:
-                other = self.paths[i]
-                t = path[(path[:, 0] >= other[0, 0]) & (path[:, 0] <= other[-1, 0])]
-                if len(t):
-                    x, y = (np.interp(t[:, 0], other[:, 0], other[:, k]) for k in (1, 2))
-                    apart = np.hypot(t[:, 1] - x, t[:, 2] - y)
+                if i != track:
+                    apart = self.apart(path, i)
                     nearest = int(apart.argmin())
-                    best = min(best, (float(apart[nearest]), float(t[nearest, 0])))
+                    best = min(best, (float(apart[nearest]), float(path[nearest, 0])))
             if best[0] < CLOSE_FT:
                 return best[1]
         gaps = np.diff(path[:, 0])
         widest = int(gaps.argmax())
         if gaps[widest] > BREAK_S:
             return float(path[widest, 0] + gaps[widest] / 2)
-        return None
+        # With the camera lost nobody knows who was near.
+        lost = int(path[:, 3].argmax())
+        return float(path[lost, 0]) if path[lost, 3] > CLOSE_FT else None
+
+    def apart(self, path: Floats, other: int) -> Floats:
+        """Feet from each point of a path to another track; infinite when that is not there."""
+        o = self.paths[other]
+        x, y = (np.interp(path[:, 0], o[:, 0], o[:, k], math.inf, math.inf) for k in (1, 2))
+        return np.asarray(np.hypot(path[:, 1] - x, path[:, 2] - y), float)
 
 
-def _settle(track: int, reads: list[_Read], swaps: _Swaps) -> list[str | None]:
-    """The cheapest story of who the track is at each look: going against a look costs its
-    weight, changing person costs SWITCH, and only where a swap could happen."""
-    names = list(dict.fromkeys(read.name for read in reads))
-    if len(names) < 2:
-        return [read.name for read in reads]
-    cost = np.zeros(len(names))
-    came = []
-    for before, read in zip([None, *reads], reads):
-        change = np.full((len(names), len(names)), math.inf)
-        if before and swaps.moment(track, before.t, read.t) is not None:
-            change[:] = SWITCH
-        np.fill_diagonal(change, 0)
-        paths = cost[:, None] + change
-        came.append(paths.argmin(0))
-        cost = paths.min(0) + [0 if name == read.name else read.weight for name in names]
-    at = int(cost.argmin())
-    story = []
-    for back in reversed(came):
-        story.append(names[at])
-        at = int(back[at])
-    return story[::-1]
-
-
-def _stories(reads: dict[int, list[_Read]], swaps: _Swaps) -> dict[int, list[str | None]]:
-    stories = {track: _settle(track, rs, swaps) for track, rs in reads.items()}
-    # Astra can swap two ids where no swap was possible on the floor. When a longer track shows
-    # that, the other player of that look takes the id that is left over.
-    by_look = {(r.look, r.name): (track, r) for track, rs in reads.items() for r in rs if r.name}
-    changed = set()
-    for track, story in stories.items():
-        for read, name in zip(reads[track], story, strict=True):
-            other = by_look.get((read.look, name)) if name else None
-            if not other or not read.name or read.name == name:
-                continue
-            if len(reads[other[0]]) < len(story):
-                other[1].name = read.name
-                changed.add(other[0])
-    return stories | {track: _settle(track, reads[track], swaps) for track in changed}
-
-
-def _cut(
-    points: list[Position],
-    reads: list[_Read],
-    story: list[str | None],
-    cuts: list[float],
-) -> list[_Piece]:
-    """The track in pieces of one person each. `cuts` has a time for every change."""
-    names = [story[0], *(b for a, b in pairwise(story) if a != b)] if story else [None]
-    edges = [-math.inf, *cuts, math.inf]
-    pieces = []
-    for name, (start, end) in zip(names, pairwise(edges), strict=True):
-        mine = [p for p in points if start <= p.t < end]
-        if mine:
-            pieces.append(_Piece(name, mine, [r for r in reads if start <= r.t < end]))
-    return pieces
-
-
-def _merged(pieces: list[_Piece]) -> list[Position]:
-    """One position at a time. Where two pieces claim a player, the one a look last put or
-    next puts him on wins."""
-    best: dict[float, tuple[float, Position]] = {}
-    for piece in pieces:
-        times = [r.t for r in piece.reads if r.name == piece.name]
-        for point in piece.points:
-            away = min((abs(point.t - t) for t in times), default=math.inf)
-            if point.t not in best or away < best[point.t][0]:
-                best[point.t] = (away, point)
-    return [best[t][1] for t in sorted(best)]
-
-
-def _marks(
-    name: str,
-    looks: list[Anchor],
-    path: list[Position],
-    owner: Mapping[int, str | None],
-    views: Views,
-) -> list[Position]:
-    """Astra's own marks of a player at the looks where no track of his is there. `owner` has
-    who the track under his mark turned out to be, by look."""
+def _spans(tracks: _Tracks, marks: list[list[_Mark]], times: list[float]) -> list[_Span]:
     out = []
-    for n, look in enumerate(looks):
-        after = bisect_left(path, look.t, key=lambda p: p.t)
-        near = path[max(after - 1, 0) : after + 1]
-        if any(abs(p.t - look.t) <= BREAK_S for p in near) or owner.get(n):
-            continue
-        for point in look.players:
-            spot = floor_spot(views.at(look.t), point.px, MARK) if point.id == name else None
-            if spot:
-                (x, y), err = spot
-                err = err if point.sure else 2 * err
-                out.append(Position(look.t, 0, x, y, err, True, point.sure, point.px))
+    on = {(m.look, m.track): m for look in marks for m in look if m.track is not None}
+    for track, points in tracks.points.items():
+        seen = [n for n, t in enumerate(times) if _foot_at(points, t)]
+        spans = [_Span(track, points[0].t, points[-1].t)]
+        for before, look in zip([None, *seen], seen, strict=False):
+            if before is not None and tracks.moment(track, times[before], times[look]) is not None:
+                spans[-1].end = times[before]
+                spans.append(_Span(track, times[look], points[-1].t))
+            if (look, track) in on:
+                spans[-1].marks.append(on[look, track])
+        out += spans
     return out
 
 
-def _off(path: list[Position], piece: list[Position]) -> float:
-    """Feet between a piece and the straight line across the gap of the path it falls in;
-    infinite when it does not fit in one."""
-    after = bisect_left(path, piece[0].t, key=lambda p: p.t)
-    if not 0 < after < len(path) or path[after].t <= piece[-1].t:
-        return math.inf
-    a, b = path[after - 1], path[after]
-    if a.t >= piece[0].t or b.t - a.t > FILL_S:
-        return math.inf
-    worst = 0.0
-    for p in (piece[0], piece[-1]):
-        share = (p.t - a.t) / (b.t - a.t)
-        worst = max(worst, math.dist((p.x, p.y), _between(a, b, share)))
-    return worst
+def _may_swap(a: _Mark, b: _Mark, marks: list[list[_Mark]], tracks: _Tracks) -> bool:
+    """Whether Astra may have given the id to somebody else between two looks: he passed close
+    to a player of his side, or had to run too fast."""
+    if a.spot is None or b.spot is None:
+        return True
+    if math.dist(a.spot, b.spot) > TOP_SPEED * (b.t - a.t):
+        return True
+    for mark in (a, b):
+        if mark.track is not None:
+            path = tracks.paths[mark.track]
+            inside = path[(path[:, 0] >= a.t) & (path[:, 0] <= b.t)]
+            if len(inside) > 1 and tracks.moment(mark.track, a.t, b.t) is not None:
+                return True
+    along = np.linspace(0, 1, 9)[:, None]
+    way = np.array(a.spot) + along * (np.array(b.spot) - a.spot)
+    then, now = ({m.point.id: m for m in marks[n]} for n in (a.look, b.look))
+    for name in (then.keys() | now.keys()) - {a.point.id}:
+        one, two = then.get(name) or now[name], now.get(name) or then[name]
+        if one.point.side != a.point.side and two.point.side != a.point.side:
+            continue
+        if one.spot is None or two.spot is None:
+            return True
+        other = np.array(one.spot) + along * (np.array(two.spot) - one.spot)
+        if np.linalg.norm(way - other, axis=1).min() < CLOSE_FT:
+            return True
+    return False
 
 
-def _between(a: Position, b: Position, share: float) -> tuple[float, float]:
-    return a.x + share * (b.x - a.x), a.y + share * (b.y - a.y)
+def _two_people(p: _Person, q: _Person) -> bool:
+    """Whether the two are in different places at one time."""
+    for a in p.spans:
+        for b in q.spans:
+            if a.track != b.track and min(a.end, b.end) - max(a.start, b.start) > OVERLAP_S:
+                return True
+    if {m.look for m in p.marks} & {m.look for m in q.marks}:
+        return True
+    for one, two in ((p, q), (q, p)):
+        for m in one.marks:
+            for s in two.spans:
+                mine = s.track == m.track if m.clear else s.track in m.near
+                if s.start <= m.t <= s.end and not mine:
+                    return True
+    return False
+
+
+class _People:
+    """Stretches of tracks and of ids, put together into persons."""
+
+    def __init__(self, spans: list[_Span], runs: Iterable[list[_Mark]]) -> None:
+        self.of_span = {span: _Person([span], []) for span in spans}
+        self.of_mark = {
+            mark: person for run in runs for person in [_Person([], list(run))] for mark in run
+        }
+        # First what is certain: a mark on a track is of the person on it. The best supported
+        # come first, since a mark can also fall on somebody who stands beside the player.
+        shared: dict[tuple[_Span, _Person], int] = defaultdict(int)
+        for span in spans:
+            for mark in span.marks:
+                shared[span, self.of_mark[mark]] += mark.clear
+        for (span, person), count in sorted(shared.items(), key=lambda item: -item[1]):
+            one, two = self.of_span[span], self.of_mark[person.marks[0]]
+            if count and one is not two and not _two_people(one, two):
+                self.merge(one, two)
+        for span in spans:
+            person = self.of_span[span]
+            for mark in span.marks:
+                if self.of_mark[mark] is not person:
+                    self.of_mark[mark].marks.remove(mark)
+                    person.marks.append(mark)
+                    self.of_mark[mark] = person
+
+    def merge(self, one: _Person, two: _Person) -> None:
+        one.spans += two.spans
+        one.marks += two.marks
+        self.of_span |= dict.fromkeys(two.spans, one)
+        self.of_mark |= dict.fromkeys(two.marks, one)
+
+    def connect(self, links: list[_Link]) -> None:
+        """Merges persons as long as the evidence settles another pair."""
+        while pair := self._settled(links):
+            self.merge(*pair)
+
+    def _settled(self, links: list[_Link]) -> tuple[_Person, _Person] | None:
+        found: dict[tuple[_Person, _Person], dict[str, float]] = defaultdict(dict)
+        for link in links:
+            one, two = self.of_mark[link.first], self.of_mark[link.second]
+            if one is not two:
+                pair = (two, one) if (two, one) in found else (one, two)
+                found[pair][link.kind] = max(found[pair].get(link.kind, 0), link.weight)
+        read = {p: (p.read("side"), p.read("number")) for p in set(self.of_mark.values())}
+        # A number nobody clearly wears is a misread, not evidence.
+        worn = {number[0] for _, number in read.values() if number and number[1] >= 2}
+
+        def speaks_for(one: _Person, two: _Person, kinds: Mapping[str, float]) -> float:
+            (side, a), (other, b) = read[one], read[two]
+            if (side and other and side[0] != other[0]) or _two_people(one, two):
+                return -math.inf
+            weight = sum(kinds.values())
+            if a and b and a[0] == b[0]:
+                weight += min(a[1], b[1])
+            elif a and b and {a[0], b[0]} <= worn:
+                weight -= min(a[1], b[1])
+            return weight
+
+        score = {pair: speaks_for(*pair, kinds) for pair, kinds in found.items()}
+        for pair, points in sorted(score.items(), key=lambda item: -item[1]):
+            rivals = [
+                other
+                for (p, q), other in score.items()
+                if (p, q) != pair and other > 0
+                for mine, theirs in ((pair[0], pair[1]), (pair[1], pair[0]))
+                if (p is mine and _two_people(q, theirs)) or (q is mine and _two_people(p, theirs))
+            ]
+            rival = max(rivals, default=0.0)
+            # The track alone will do when Astra has nothing sure to say against it: no other id
+            # and no other player's number.
+            doubt = rival > UNSURE or points < sum(found[pair].values())
+            enough = SETTLED if doubt or "track" not in found[pair] else 1.0
+            if points >= enough and points - rival >= UNSURE:
+                return pair
+        return None
+
+
+def _links(spans: list[_Span], ids: Iterable[list[list[_Mark]]]) -> list[_Link]:
+    out = []
+    tracks: dict[int, list[_Span]] = defaultdict(list)
+    for span in spans:
+        if span.marks:
+            tracks[span.track].append(span)
+    for mine in tracks.values():
+        for a, b in pairwise(mine):
+            out.append(_Link(a.marks[-1], b.marks[0], "track", 1.0))
+        for n, a in enumerate(mine):
+            for b in mine[n + 2 :]:
+                # Track and id agree again after a short disagreement.
+                one, two = a.marks[-1], b.marks[0]
+                if two.t - one.t <= BLIP_S and one.point.id == two.point.id:
+                    out += [_Link(one, two, "track", 1.0), _Link(one, two, "id", _weight(one, two))]
+    for runs in ids:
+        for before, after in combinations(runs, 2):
+            one, two = before[-1], after[0]
+            out.append(_Link(one, two, "id", _weight(one, two)))
+    return out
+
+
+def _weight(a: _Mark, b: _Mark) -> float:
+    return 1.0 if a.point.sure and b.point.sure else UNSURE
 
 
 def _clock(tracks: Mapping[int, list[Position]], views: Sequence[View]) -> list[float]:
@@ -376,98 +525,204 @@ def _clock(tracks: Mapping[int, list[Position]], views: Sequence[View]) -> list[
     return sorted(out)
 
 
+def _confirmed(spans: list[_Span], owners: Mapping[_Span, _Person]) -> list[float]:
+    """When a look had an id on the track that is the person's own."""
+    out = []
+    for span in spans:
+        marks = owners[span].marks
+        ids = {m.point.id for m in marks if m.clear} or {m.point.id for m in marks[:1]}
+        out += [m.t for m in span.marks if m.point.id in ids]
+    return out
+
+
+def _cut(
+    spans: list[_Span], owners: Mapping[_Span, _Person], tracks: _Tracks, times: list[float]
+) -> dict[_Person, list[Position]]:
+    """The points of one track by person. `times` are those of its looks. Where it changes
+    person, and where a look next to it did not confirm who he is, a point near somebody else
+    may be of either, and says so."""
+    points = tracks.points[spans[0].track]
+    path = tracks.paths[spans[0].track]
+    others = [tracks.apart(path, i) for i in tracks.paths if i != spans[0].track]
+    nearest = np.min(others, axis=0) if others else np.full(len(path), math.inf)
+    sure = [-math.inf, *_confirmed(spans, owners), math.inf]
+    unsure = [
+        (a, b) for a, b in pairwise(sure) if math.isinf(b - a) or any(a < t < b for t in times)
+    ]
+    cuts = []
+    for a, b in pairwise(spans):
+        old, new = owners[a], owners[b]
+        if old is not new:
+            first = {span.track for person in (old, new) for span in person.spans}
+            cut = tracks.moment(a.track, a.end, b.start, first) or (a.end + b.start) / 2
+            cuts.append((max(cut, math.nextafter(a.end, math.inf)), new))
+            unsure.append((a.end, b.start))
+    out: dict[_Person, list[Position]] = defaultdict(list)
+    for p, far in zip(points, nearest, strict=True):
+        owner = next((new for cut, new in reversed(cuts) if p.t >= cut), owners[spans[0]])
+        if far < CLOSE_FT and any(start < p.t < end for start, end in unsure):
+            p = replace(p, err_ft=max(p.err_ft, float(far)), seen=False)
+        out[owner].append(p)
+    return out
+
+
+def _path(
+    person: _Person, pieces: list[list[Position]], tracks: _Tracks, clock: list[float], views: Views
+) -> list[Position]:
+    """Everything known of a person: his stretches of tracks, Astra's marks where nobody
+    tracked him, and guesses between them."""
+    path = sorted({p.t: p for piece in pieces for p in piece}.values(), key=lambda p: p.t)
+    for mark in person.marks:
+        after = bisect_left(path, mark.t, key=lambda p: p.t)
+        beside = path[max(after - 1, 0) : after + 1]
+        spot = floor_spot(views.at(mark.t), mark.point.px, MARK)
+        # Beside a track that may be his, a mark of nobody known is most likely that track.
+        if any(abs(p.t - mark.t) <= BREAK_S for p in beside) or not spot:
+            continue
+        if person.spans or not mark.near:
+            sure = mark.point.sure
+            err = spot[1] if sure else 2 * spot[1]
+            path.insert(after, Position(mark.t, 0, *spot[0], err, True, sure, mark.point.px))
+    out = path[:1]
+    mine = {p.t for p in path}
+    theirs = sorted({p.t for s in person.spans for p in tracks.points[s.track]} - mine)
+    for a, b in pairwise(path):
+        # No guess while a stretch of his own track goes under another name.
+        after = bisect_left(theirs, a.t)
+        cut = after < len(theirs) and theirs[after] < b.t
+        out += [b] if cut else fill([a, b], clock, views)[1:]
+    return out
+
+
 def pull(
     tracks: Mapping[int, list[Position]], anchors: list[Anchor], views: Sequence[View]
-) -> tuple[dict[int, list[Position]], dict[int, str]]:
-    """One track per player Astra named, and who each one is.
+) -> tuple[dict[int, list[Position]], dict[int, str], list[Anchor]]:
+    """One track per person, the id of each one Astra marked, and the looks with those ids.
 
-    Tracks are cut where two people swapped and pieces of one player are put together. Where
-    the detector missed a player, Astra's marks stand, with guesses between them. People Astra
-    saw and did not mark at several looks are not players and are left out. Tracks that no
-    look covers stay, without a name.
+    The looks come back with every mark under the id of the person it is on, so `sides` and
+    `numbers` must read those and not the ones given. After a close crossing where track and id
+    disagree and no number settles it, a player goes on under a new id. Where the detector
+    missed a player, Astra's marks stand, with guesses between them. People Astra saw at several
+    looks and never marked are not players and are left out. Tracks that no look covers stay,
+    without an id.
     """
-    looks = sorted((a for a in anchors if a.players), key=lambda a: a.t)
+    looks = sorted(anchors, key=lambda a: a.t)
+    seen = [a for a in looks if a.players]
+    times = [a.t for a in seen]
     width = views[0].lens.size[0] if views else 0
     look_at = Views(views)
-    tracks = {i: points for i, points in tracks.items() if points}
-    swaps = _Swaps(tracks)
-    reads, marked = _read_looks(tracks, looks, width)
-    said = {(r.look, i): r.name for i, rs in reads.items() for r in rs}
-    stories = _stories(reads, swaps)
+    paths = _Tracks({i: points for i, points in tracks.items() if points})
+    marks = []
+    for n, look in enumerate(seen):
+        feet = {i: foot for i, points in paths.points.items() if (foot := _foot_at(points, look.t))}
+        marks.append(_place_marks(n, look, feet, look_at, width))
+    ids: dict[str, list[_Mark]] = defaultdict(list)
+    for mark in (mark for look in marks for mark in look):
+        ids[mark.point.id].append(mark)
+    runs = []
+    for mine in ids.values():
+        runs.append([[mine[0]]])
+        for a, b in pairwise(mine):
+            if _may_swap(a, b, marks, paths):
+                runs[-1].append([])
+            runs[-1][-1].append(b)
+    spans = _spans(paths, marks, times)
+    people = _People(spans, flat.from_iterable(runs))
+    people.connect(_links(spans, runs))
 
-    named: dict[str, list[_Piece]] = defaultdict(list)
-    unnamed: list[_Piece] = []
-    finally_: dict[tuple[int, int], str | None] = {}
-    for track, points in tracks.items():
-        story = stories[track]
-        cuts = []
-        for (a, old), (b, new) in pairwise(zip(reads[track], story, strict=True)):
-            if old != new:
-                # Best is the track that Astra had on the new person before or the old one after.
-                first = [
-                    i
-                    for i in tracks
-                    if i != track
-                    and (
-                        new and said.get((a.look, i)) == new or old and said.get((b.look, i)) == old
-                    )
-                ]
-                moment = swaps.moment(track, a.t, b.t, first)
-                # After the first look, so that each look stays with the person it was of.
-                cuts.append(max(moment or (a.t + b.t) / 2, math.nextafter(a.t, math.inf)))
-        for read, name in zip(reads[track], story, strict=True):
-            finally_[read.look, track] = name
-        for piece in _cut(points, reads[track], story, cuts):
-            if piece.name:
-                named[piece.name].append(piece)
-            elif len(piece.reads) < SEVERAL:
-                unnamed.append(piece)
-
-    paths = {name: _merged(pieces) for name, pieces in named.items()}
-    for name in dict.fromkeys(p.id for look in looks for p in look.players):
-        path = paths.get(name, [])
-        owner = {n: finally_[n, i] for (n, who), i in marked.items() if who == name}
-        path = path + _marks(name, looks, path, owner, look_at)
-        if path:
-            paths[name] = sorted(path, key=lambda p: p.t)
-    left = []
-    for piece in sorted(unnamed, key=lambda piece: piece.points[0].t):
-        fits = [name for name, path in paths.items() if _off(path, piece.points) <= LOST_FT]
-        if len(fits) == 1 and not piece.reads:
-            paths[fits[0]] = sorted(paths[fits[0]] + piece.points, key=lambda p: p.t)
-        else:
-            left.append(piece.points)
+    pieces: dict[_Person, list[list[Position]]] = defaultdict(list)
+    for track, points in paths.points.items():
+        stretches = [span for span in spans if span.track == track]
+        at = [t for t in times if _foot_at(points, t)]
+        marked = any(track in m.near for look in marks for m in look)
+        if not marked and len(at) >= SEVERAL and at[-1] - at[0] >= SEVERAL_S:
+            continue
+        _name_unmarked(stretches, people)
+        for person, piece in _cut(stretches, people.of_span, paths, at).items():
+            pieces[person].append(piece)
 
     clock = _clock(tracks, views)
     out: dict[int, list[Position]] = {}
+    names: dict[_Person, str] = {}
     who: dict[int, str] = {}
     fresh = max(tracks, default=0) + 1
-    for owner_name, path in [*paths.items(), *((None, points) for points in left)]:
-        # A piece keeps the id of its track unless another piece already has it.
-        old_id = next((p.track for p in path if p.track and p.track not in out), 0)
-        track = old_id or fresh
-        fresh += not old_id
-        path = [replace(p, track=track) for p in path]
-        out[track] = fill(path, clock, look_at)
-        if owner_name:
-            who[track] = owner_name
-    return out, who
+    everybody = dict.fromkeys([*people.of_mark.values(), *pieces])
+    for person in everybody:
+        if person.marks:
+            name = base = min(person.marks, key=lambda m: m.t).point.id
+            count = 1
+            while name in names.values():
+                count += 1
+                name = f"{base}~{count}"
+            names[person] = name
+        path = _path(person, pieces[person], paths, clock, look_at)
+        if not path:
+            continue
+        # A person keeps the id of his first track unless another one already has it.
+        track = next((p.track for p in path if p.track and p.track not in out), 0)
+        if not track:
+            track, fresh = fresh, fresh + 1
+        out[track] = [replace(p, track=track) for p in path]
+        if person in names:
+            who[track] = names[person]
+    return out, who, _renamed(looks, marks, {m: names[p] for m, p in people.of_mark.items()})
+
+
+def _name_unmarked(spans: list[_Span], people: _People) -> None:
+    """Gives the stretches of a track without a mark to the person beside them, and otherwise,
+    between two persons, makes each row of them one unnamed person."""
+    at = 0
+    while at < len(spans):
+        end = at
+        while end < len(spans) and not spans[end].marks:
+            end += 1
+        if end > at:
+            person = _Person(spans[at:end], [])
+            beside = {people.of_span[span] for span in (*spans[:at][-1:], *spans[end : end + 1])}
+            if len(beside) == 1 and not _two_people(person, *beside):
+                (known,) = beside
+                known.spans += person.spans
+                person = known
+            people.of_span |= dict.fromkeys(spans[at:end], person)
+        at = end + 1
+
+
+def _renamed(
+    looks: list[Anchor], marks: list[list[_Mark]], names: Mapping[_Mark, str]
+) -> list[Anchor]:
+    out = []
+    rows = iter(marks)
+    for look in looks:
+        row = next(rows) if look.players else []
+        new = {m.point.id: names[m] for m in row}
+        out.append(
+            replace(
+                look,
+                players=[replace(m.point, id=names[m]) for m in row],
+                holder=new.get(look.holder, look.holder) if look.holder else None,
+            )
+        )
+    return out
 
 
 # --- Sides, numbers, and players who come back
 
 
-def sides(anchors: list[Anchor]) -> dict[str, str]:
-    """home for the lighter shirts and away for the darker; other when the looks are split."""
-    votes: dict[str, Counter[str]] = defaultdict(Counter)
+def _by_id(anchors: list[Anchor]) -> dict[str, list[AnchorPoint]]:
+    out: dict[str, list[AnchorPoint]] = defaultdict(list)
     for look in anchors:
         for p in look.players:
-            side = SIDES.get(p.side, "other")
-            votes[p.id][side] += 1 if p.sure else UNSURE  # type: ignore[assignment]
+            out[p.id].append(p)
+    return out
+
+
+def sides(anchors: list[Anchor]) -> dict[str, str]:
+    """home for the lighter shirts and away for the darker; other when the looks are split."""
     out = {}
-    for name, count in votes.items():
-        (top, most), *rest = count.most_common()
-        out[name] = top if not rest or most > rest[0][1] else "other"
+    for name, points in _by_id(anchors).items():
+        votes = _votes(points, "side")
+        light, dark = votes.get("light", 0), votes.get("dark", 0)
+        out[name] = "other" if light == dark else SIDES["light" if light > dark else "dark"]
     return out
 
 
@@ -481,33 +736,24 @@ def numbers(
     `roster` has the numbers of each side. A side that is not in it is read as if there were
     no roster.
     """
-    votes: dict[str, Counter[str]] = defaultdict(Counter)
-    for look in anchors:
-        for p in look.players:
-            count = votes[p.id]
-            if p.number and p.number.isdecimal():
-                count[p.number] += 1 if p.sure else UNSURE  # type: ignore[assignment]
+    players = _by_id(anchors)
     won: dict[str, tuple[str, float]] = {}
-    for name, count in votes.items():
+    for name, points in players.items():
         listed = (roster or {}).get(sides.get(name, "other"))
-        top = [(n, c) for n, c in count.most_common() if not listed or n in listed]
-        if not top:
-            continue
-        number, most = top[0]
-        second = top[1][1] if len(top) > 1 else 0
-        enough = most >= (ROSTER_READS if listed else READS)
-        if enough and most >= MARGIN * second and most >= SHARE * count.total():
-            won[name] = (number, most)
-    # Two players of one side in one picture cannot share a number: the one read more keeps it.
+        best = _winner(_votes(points, "number"))
+        enough = best and best[1] >= (ROSTER_READS if listed else READS)
+        if best and enough and (not listed or best[0] in listed):
+            won[name] = best
+    # Two players of one side in one picture cannot share a number.
     beaten = set()
     for look in anchors:
         here = [p.id for p in look.players if p.id in won]
         for a in here:
             for b in here:
                 same = won[a][0] == won[b][0] and sides.get(a) == sides.get(b)
-                if a != b and same and won[a][1] <= won[b][1]:
+                if a != b and same and won[a][1] < MARGIN * won[b][1]:
                     beaten.add(a)
-    return {name: won[name][0] if name in won and name not in beaten else None for name in votes}
+    return {name: won[name][0] if name in won and name not in beaten else None for name in players}
 
 
 def join(

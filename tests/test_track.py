@@ -103,6 +103,8 @@ def test_jump_does_not_throw_a_player_backwards() -> None:
     assert max(moved_ft(track)) < 1.5 and any(not p.on_floor for p in track)
     assert off(track, jumper) < 1
     assert all(p.on_floor == (jumper(p.t)[2] == 0) for p in track)
+    # The error covers how far each point was moved back.
+    assert all(p.err_ft > 5 for p in track if not p.on_floor)
 
 
 def test_running_away_from_the_camera_is_not_a_jump() -> None:
