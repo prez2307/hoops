@@ -22,13 +22,26 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "$args failed with code $LASTEXITCODE" }
 }
 
-function Install-Program($command, $package) {
-    if (Get-Command $command -ErrorAction SilentlyContinue) { return }
-    Invoke-Checked winget install --id $package --exact --source winget --scope user `
-        --accept-package-agreements --accept-source-agreements
+function Find-Program($command) {
+    if (Get-Command $command -ErrorAction SilentlyContinue) { return $true }
     # winget adds the program to the saved PATH, not to the one of this window.
     $env:Path = $env:Path + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
+    # Without Developer Mode winget cannot give a program its short name, and Codex is left with
+    # its long one. This small file next to it gives it the short name.
+    $long = Get-Command "$command-*-pc-windows-msvc.exe" -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($long) {
+        $short = Join-Path (Split-Path $long.Source) "$command.cmd"
+        Set-Content $short "@`"%~dp0$($long.Name)`" %*" -Encoding ascii
+    }
+    return [bool](Get-Command $command -ErrorAction SilentlyContinue)
+}
+
+function Install-Program($command, $package) {
+    if (Find-Program $command) { return }
+    Invoke-Checked winget install --id $package --exact --source winget --scope user `
+        --accept-package-agreements --accept-source-agreements
+    if (-not (Find-Program $command)) {
         throw "$command was installed but is not found yet. Open a new window and run this again."
     }
 }
