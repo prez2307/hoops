@@ -424,10 +424,11 @@ def test_identify_chains_requests_and_gives_sides_and_numbers_by_track() -> None
     ]
     tracks = steady(views) | {3: track(3, views, lambda t: (70, 45), end=1)}  # nobody marks him
     roster = {"home": {"12", "23"}}
-    people, side, number, looks = identify(tracks, groups, views, roster)
+    people, side, number, looks, who = identify(tracks, groups, views, roster)
     assert set(people) == {1, 2, 3}
     assert number == {1: "12", 2: "23", 3: None}
     assert side == {1: "home", 2: "home", 3: "other"}
+    assert set(who) == {1, 2} and set(who.values()) == {p.id for p in looks[0].players}
     assert [a.t for a in looks] == [0, 0.5, 1, 1.5, 2, 4.5, 5.2]
     for look in looks:
         assert {p.id: p.px for p in look.players} == {
@@ -438,7 +439,7 @@ def test_identify_chains_requests_and_gives_sides_and_numbers_by_track() -> None
 def test_identify_names_nobody_without_a_camera() -> None:
     tracks = {1: track(1, camera(1), left)}
     look = Anchor(0, [mark("A", number="12")], None, "A")
-    assert identify(tracks, [[look], [look]], [], None) == (tracks, {1: "other"}, {1: None}, [])
+    assert identify(tracks, [[look], [look]], [], None) == (tracks, {1: "other"}, {1: None}, [], {})
 
 
 # --- Sides and numbers

@@ -48,19 +48,24 @@ export function clock(seconds: number): string {
 
 const STEPS: Record<string, string> = {
   prepare: 'Getting the video ready',
+  plays: 'Finding when the game is played',
   detect: 'Finding players and the ball',
   court: 'Finding the court',
   camera: 'Following the camera',
   anchors: 'Checking who is where',
-  track: 'Following each player',
-  identity: 'Reading shirt numbers',
-  ball: 'Following the ball',
+  track: 'Following each player and the ball',
   log: 'Writing down each play',
-  events: 'Finding passes and shots',
+  game: 'Finding passes and shots',
   checks: 'Looking again at close calls',
   replay: 'Drawing the replays',
 }
 export const stepName = (step: string) => STEPS[step] ?? upper(step)
+
+/** Why part of the work stands still. Nothing is lost, and it goes on by itself. */
+export const waitingFor = (reason: string) =>
+  /sign|not found/i.test(reason)
+    ? 'Waiting: Codex has to be installed and signed in with ChatGPT on this computer. The work then goes on by itself'
+    : 'Waiting until the ChatGPT plan can be used again. The work then goes on by itself'
 
 export const gameName = (game: Game) =>
   game.opponent ? `vs. ${game.opponent}` : game.name.replace(/\.[a-z0-9]{2,4}$/i, '')

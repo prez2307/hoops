@@ -34,7 +34,7 @@ HOST = "127.0.0.1"
 PORT = 8000
 PIECE = 8 * 1024 * 1024
 NO_ROOM = "There isn't enough free space on this computer."
-LAST_STEP = "replay"  # a game is ready when this pipeline step has finished
+LAST_STEP = "replay"  # a game is ready when this pipeline step and all others have finished
 WEB = Path(__file__).parents[2] / "web" / "dist"
 
 
@@ -56,6 +56,7 @@ class GameSummary(BaseModel):
     opponent: str | None
     date: datetime.date | None
     state: Literal["waiting", "working", "ready"]
+    reason: str | None  # what the work is waiting for, such as the ChatGPT plan
     steps: list[StepProgress]
     possessions: int
     has_video: bool  # the copy that plays in the browser exists
@@ -168,10 +169,7 @@ def _possession_of(known: int | None, t: float, possessions: list[db.Possession]
 def create_app(
     store: Store, engine: Engine, team_id: int, start: Callable[[int], None] = lambda game_id: None
 ) -> FastAPI:
-    """start(game_id) is called once when a game's video has arrived. It must return at once.
-
-    Task 11 passes the function that starts processing in the background.
-    """
+    """start(game_id) is called once when a game's video has arrived. It must return at once."""
     app = FastAPI(title="Film room", docs_url=None, redoc_url=None)
     app.add_middleware(OnlyThisApp)
 
@@ -197,8 +195,10 @@ def create_app(
 
     def summary(session: Session, game: db.Game) -> GameSummary:
         steps = _steps(session, game)
-        last = next((s for s in steps if s.step == LAST_STEP), None)
-        finished = last is not None and last.done + last.failed >= last.total
+        # The last step also runs early, on the part of the game that is finished.
+        finished = any(s.step == LAST_STEP for s in steps) and all(
+            s.done + s.failed >= s.total for s in steps
+        )
         info = f"games/{game.id}/upload.json"
         return GameSummary(
             id=game.id,
@@ -206,6 +206,11 @@ def create_app(
             opponent=game.opponent,
             date=game.date,
             state="ready" if finished else "working" if steps else "waiting",
+            reason=session.scalar(
+                select(db.Run.error)
+                .where(db.Run.game_id == game.id, db.Run.state == "waiting")
+                .limit(1)
+            ),
             steps=steps,
             possessions=len(possessions_of(session, game.id)),
             has_video=store.exists(browser_key(game.id)),

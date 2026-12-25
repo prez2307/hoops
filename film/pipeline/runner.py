@@ -62,6 +62,8 @@ class Context:
     end_s: float = 0.0
     own_s: tuple[float, float] = (-math.inf, math.inf)  # events here are this run's to save
     inputs: dict[str, dict[int, str]] = field(default_factory=dict)  # step -> chunk -> key
+    # For a whole-game step, the chunks that are finished. One without a result failed.
+    settled: frozenset[int] = frozenset()
 
     def read(self, step: str, chunk: int | None = None) -> bytes:
         """A needed step's result: the whole-game one, or the one for this chunk or the given one."""
@@ -289,8 +291,9 @@ class _Job:
             if not step.chunked and self.steps[name].chunked:
                 there &= set(self.finished)
             inputs[name] = {c: self.keys[name, c] for c in wanted if c in there}
-            # None for a missing chunk: when it turns up, whole-game steps run again.
-            hashes.append([self.hashes[name, c] if c in there else None for c in wanted])
+            # When a missing chunk turns up, or turns out to have failed, they run again.
+            gone = {c: "failed" if c in self.finished else None for c in wanted}
+            hashes.append([self.hashes[name, c] if c in there else gone[c] for c in wanted])
         blocked = [name for name in step.needs if not inputs[name]]
 
         parts = [step.name, step.version, self.video, chunk, hashes]
@@ -338,7 +341,13 @@ class _Job:
     def context(self, chunk: int | None, inputs: dict[str, dict[int, str]]) -> Context:
         end = self.start_s + self.duration_s
         if chunk is None:
-            return replace(self.ctx, start_s=self.start_s, end_s=end, inputs=inputs)
+            return replace(
+                self.ctx,
+                start_s=self.start_s,
+                end_s=end,
+                inputs=inputs,
+                settled=frozenset(self.finished),
+            )
         start = self.start_s + chunk * CHUNK_S
         # The overlap belongs to the next chunk, so nothing is logged twice.
         own = (

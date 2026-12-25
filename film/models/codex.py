@@ -142,17 +142,14 @@ class ShotCheck(BaseModel):
     sure: bool
 
 
-class NumberRead(BaseModel):
-    label: str
-    number: str | None
+class PlayFrame(BaseModel):
+    frame: int
+    state: Literal["live", "dead", "unclear"]
 
 
-class Numbers(BaseModel):
-    reads: list[NumberRead]
-
-
-class Whistle(BaseModel):
-    kind: Literal["foul", "violation", "out_of_bounds", "timeout", "unclear"]
+class PlaySheet(BaseModel):
+    frames: list[PlayFrame]
+    scoreboard: Scoreboard | None
 
 
 LABEL_PX = 28

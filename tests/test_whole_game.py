@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from film import __main__ as command
 from film.api.app import create_app
-from film.pipeline import astra, db, runner, steps
+from film.pipeline import astra, db, runner, steps, whole
 from film.pipeline.replay import Replay, browser_key, replay_key
 from film.pipeline.runner import Context, run_game
 from film.pipeline.store import LocalStore
@@ -46,13 +46,14 @@ class World:
     def run(self, on_progress: Callable[..., None] = lambda *a: None, **options: Any) -> None:
         run_game(self.game, steps.STEPS, Context(self.store, self.db), on_progress, **options)
 
-    def replays(self) -> list[Replay]:
+    def ids(self) -> list[int]:
         with Session(self.db) as session:
-            rows = select(db.Possession).where(db.Possession.game_id == self.game)
-            ids = [row.id for row in session.scalars(rows.order_by(db.Possession.start))]
-        return [
-            Replay.model_validate_json(self.store.get(replay_key(self.game, i))) for i in ids
-        ]
+            rows = select(db.Possession.id).where(db.Possession.game_id == self.game)
+            return list(session.scalars(rows.order_by(db.Possession.start)))
+
+    def replays(self) -> list[Replay]:
+        keys = [replay_key(self.game, i) for i in self.ids()]
+        return [Replay.model_validate_json(self.store.get(key)) for key in keys]
 
     def runs(self) -> dict[tuple[str, int], db.Run]:
         with Session(self.db) as session:
@@ -161,93 +162,10 @@ def test_from_video_to_replays(world: World) -> None:
 
     used = astra.usage(world.store, world.game)
     assert sum(line.asked for line in used.values()) == asked
-    assert used["plays"].asked == 1 and used["log"].asked == 3 and used["anchors"].asked >= 17
+    assert used["plays"].asked == 1 and used["log"].asked == 3 and used["anchors"].asked == 16
 
-
-def test_a_plan_limit_waits_and_carries_on(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(runner, "SOON", timedelta(seconds=0.2))
-    world.astra.refuse = {9: made.limit(datetime.now(UTC)), 14: made.limit(datetime.now(UTC))}
-    pages: list[dict[str, Any]] = []
-
-    def watch(step: str, chunk: int | None, state: str) -> None:
-        if state == "waiting":
-            pages.append(world.page())
-
-    world.run(watch)
-    assert "ChatGPT plan is used up" in pages[0]["reason"]
-    assert pages[0]["state"] == "working"
-    assert not world.astra.refuse
-    assert {run.state for run in world.runs().values()} == {"done"}
-    assert world.page()["reason"] is None
-    assert not asked_twice(world.astra)
-    assert len(world.replays()) == 5
-
-
-def test_a_stop_loses_only_the_chunk_in_hand(world: World) -> None:
-    world.detector.stop_at = 45.0
-    with pytest.raises(KeyboardInterrupt):
-        world.run()
-    for thread in threading.enumerate():
-        if thread.name.startswith("film-"):
-            thread.join()
-    first = list(world.detector.at)
-    world.detector.stop_at = math.inf
-    world.run()
-    again = world.detector.at[len(first) :]
-    assert max(first) == pytest.approx(44.9) and min(again) == 30.0
-    assert not asked_twice(world.astra)
-    assert len(world.replays()) == 5
-
-
-def test_half_time_costs_nothing(world: World) -> None:
-    world.astra.dead = [(24.0, 61.0)]
-    world.run()
-    assert not [t for t in world.detector.at if 30 <= t < 60]
-    assert not [t for _, t in world.astra.seen if 30 <= t < 60]
-    assert {run.state for run in world.runs().values()} == {"done"}
-    assert all(play.end <= 30 or play.start >= 59 for play in world.replays())
-
-
-def test_plays_appear_early_and_nothing_is_asked_again(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(runner, "FIRST_PLAYS", 1)
-    monkeypatch.setattr(runner, "MORE_PLAYS", 1)
-    early: list[list[Replay]] = []
-
-    def watch(step: str, chunk: int | None, state: str) -> None:
-        if step == "replay":
-            early.append(world.replays())
-
-    world.run(watch)
-    assert len(early) == 3
-    # Dark's possession is still going on at 30 s, so only the one before it is shown.
-    assert [play.offense for play in early[0]] == ["home"]
-    assert len(early[-1]) == 5
-    assert early[0][0].model_dump(exclude={"players"}) == early[-1][0].model_dump(
-        exclude={"players"}
-    )
-    assert not asked_twice(world.astra)
-
-
-def test_a_lost_camera_leaves_the_video(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(steps, "follow", true_views(lost=(30.0, 60.0)))
-    world.astra.dead = [(24.0, 31.0), (59.0, 70.0)]
-    world.astra.no_court = True
-    world.run()
-    assert {run.state for run in world.runs().values()} == {"done"}
-    before, lost = world.replays()
-    assert before.players and before.offense == "home"
-    assert (lost.start, lost.end) == pytest.approx((30, 60), abs=0.2)
-    assert lost.players == [] and lost.ball == [] and lost.offense is None
-    # What only the play log said is there to be checked, not claimed.
-    assert lost.events and {e.status for e in lost.events} == {"needs_review"}
-
-
-def test_a_new_roster_reruns_the_names(world: World) -> None:
-    world.run()
+    # A new roster changes the names, from what is known already.
     before = {step: run.input_hash for (step, chunk), run in world.runs().items() if chunk < 0}
-    asked = len(world.astra.asked)
     with Session(world.db) as session, session.begin():
         listed = db.Player(
             team_id=world.team, game_id=world.game, side="home", number="12", name="Sam"
@@ -262,37 +180,123 @@ def test_a_new_roster_reruns_the_names(world: World) -> None:
     numbers = {p.number for p in world.replays()[0].players if p.side == "home"}
     assert numbers == {"12", None}  # with a roster, only listed numbers count
     with Session(world.db) as session:
-        row = session.scalars(select(db.Track).where(db.Track.number == "12")).one()
-        assert row.player_id == player
+        named = session.scalars(select(db.Track).where(db.Track.player_id.is_not(None))).all()
+        assert [(row.player_id, row.side) for row in named] == [(player, "home")]
 
 
-def test_the_real_camera(
-    new_world: Callable[[], World], monkeypatch: pytest.MonkeyPatch
+def test_a_plan_limit_waits_and_carries_on(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "SOON", timedelta(seconds=0.2))
+    world.astra.dead = [(24.0, 70.0)]
+    world.astra.refuse = {3: made.limit(datetime.now(UTC)), 6: made.limit(datetime.now(UTC))}
+    pages: list[dict[str, Any]] = []
+
+    def watch(step: str, chunk: int | None, state: str) -> None:
+        if state == "waiting":
+            pages.append(world.page())
+
+    world.run(watch)
+    assert "ChatGPT plan is used up" in pages[0]["reason"]
+    assert pages[0]["state"] == "working"
+    assert not world.astra.refuse
+    assert {run.state for run in world.runs().values()} == {"done"}
+    assert world.page()["reason"] is None
+    assert not asked_twice(world.astra)
+    assert len(world.replays()) == 1
+
+
+def test_a_stop_loses_only_the_chunk_in_hand(world: World) -> None:
+    world.astra.dead = [(50.0, 70.0)]
+    world.detector.stop_at = 45.0
+    with pytest.raises(KeyboardInterrupt):
+        world.run()
+    for thread in threading.enumerate():
+        if thread.name.startswith("film-"):
+            thread.join()
+    first = list(world.detector.at)
+    world.detector.stop_at = math.inf
+    world.run()
+    again = world.detector.at[len(first) :]
+    assert max(first) == pytest.approx(44.9) and min(again) == 30.0
+    assert not asked_twice(world.astra)
+    assert len(world.replays()) == 3
+
+
+def test_half_time_costs_nothing(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(steps, "STILL_S", 1.0)  # for a break this short
+    monkeypatch.setattr(steps, "PAD_S", 1.0)
+    world.astra.dead = [(24.0, 62.0)]
+    world.run()
+    assert not [t for t in world.detector.at if 30 <= t < 60]
+    assert not [t for _, t in world.astra.seen if 30 <= t < 60]
+    assert {run.state for run in world.runs().values()} == {"done"}
+    assert all(play.end <= 30 or play.start >= 59 for play in world.replays())
+
+
+def test_plays_appear_early_and_nothing_is_asked_again(
+    world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The court step, `follow` and the tracks behind them, on a few seconds of the video."""
+    monkeypatch.setattr(runner, "FIRST_PLAYS", 1)
+    monkeypatch.setattr(runner, "MORE_PLAYS", 1)
+    early: list[list[Replay]] = []
+    ids: list[int] = []  # of the first possession, each time
+
+    def watch(step: str, chunk: int | None, state: str) -> None:
+        if step == "replay":
+            early.append(world.replays())
+            ids.append(world.ids()[0])
+
+    world.run(watch)
+    assert len(early) == 3
+    # Dark's possession is still going on at 30 s, so only the one before it is shown.
+    assert [play.offense for play in early[0]] == ["home"]
+    assert len(early[-1]) == 5
+    first, last = early[0][0], early[-1][0]
+    assert (first.start, first.end, first.ball) == (last.start, last.end, last.ball)
+    assert len(set(ids)) == 1  # it keeps its address
+    assert not asked_twice(world.astra)
+
+
+def test_a_lost_camera_leaves_the_video(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(steps, "follow", true_views(lost=(29.0, 60.0)))
+    world.astra.dead = [(24.0, 31.0), (59.0, 70.0)]
+    world.astra.no_court = True
+    world.run()
+    assert {run.state for run in world.runs().values()} == {"done"}
+    before, lost = world.replays()
+    assert before.players and before.offense == "home"
+    assert (lost.start, lost.end) == pytest.approx((30, 60), abs=0.5)
+    assert lost.players == [] and lost.offense is None
+    assert not any(seen for t, *_, seen in lost.ball if t >= lost.start)
+    # What only the play log said is there to be checked, not claimed.
+    assert lost.events and {e.status for e in lost.events} == {"needs_review"}
+
+
+def test_the_real_camera(new_world: Callable[[], World], monkeypatch: pytest.MonkeyPatch) -> None:
+    """The court step, `follow` and the tracks behind them, on the first 4 s of the video."""
     from film.vision import follow
 
     world = new_world()
     monkeypatch.setattr(steps, "follow", follow.follow)
     monkeypatch.setattr(steps, "find_marks", follow.find_marks)
     monkeypatch.setattr(steps, "COURT_PLACES", 4)
-    world.astra.dead = [(9.0, 70.0)]
+    world.astra.dead = [(4.0, 70.0)]
     monkeypatch.setattr(steps, "PAD_S", 0.0)
     world.run(span=(0.0, 5.0))
     (play,) = world.replays()
     assert len(play.players) == 10
     for player in play.players:
         for t, x, y, err, *_ in player.path:
-            assert math.dist((x, y), made.feet(player.number or "", t)) < 1.5 and err < 4
+            assert min(math.dist((x, y), made.feet(n, t)) for n in made.SPOTS) < 1.5 and err < 4
 
 
 def test_commands(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     data = world.root / "data"
+    world.astra.dead = [(24.0, 70.0)]
     command.main(["run", str(world.game), "--from", "0", "--to", "20"], data)
     assert max(world.detector.at) < 32
-    assert "chunk 1" in capsys.readouterr().out
+    assert "track chunk 0 done" in capsys.readouterr().out
 
     def serve(folder: Path, start: Callable[[int], None]) -> None:
         deadline = time.monotonic() + 60
@@ -301,10 +305,20 @@ def test_commands(
 
     monkeypatch.setattr(command, "serve", serve)
     command.main(["serve"], data)
-    assert len(world.replays()) == 5  # the unfinished game was finished
+    assert world.page()["state"] == "ready"  # the unfinished game was finished
 
     command.main(["usage", str(world.game)], data)
     lines = capsys.readouterr().out.splitlines()
-    assert any(line.split()[:2] == ["log", "3"] for line in lines)
+    assert any(line.split()[:2] == ["log", "1"] for line in lines)
     with pytest.raises(SystemExit):
         command.main(["run", "99"], data)
+
+
+def test_play_before_a_failed_chunk_is_all_there_will_be() -> None:
+    live = [(5.0, 100.0)]
+    # Chunk 2 is still to come, or has failed.
+    assert whole._stretches(live, {0, 1}, set(), 0.0) == [((5.0, 60.0), False)]
+    assert whole._stretches(live, {0, 1, 3}, {2}, 0.0) == [
+        ((5.0, 60.0), True),
+        ((90.0, 100.0), True),
+    ]

@@ -7,6 +7,7 @@ Chunked reading and the H.264 writer are ported from CourtIntel pipeline/video.p
 (MIT, see THIRD_PARTY.md), with its frame-count timing replaced.
 """
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
@@ -154,6 +155,30 @@ def frames(
         source = _nearest(source, start_s, end_s, fps)
     for time, frame in source:
         yield time, _turn(frame.to_ndarray(format="bgr24"), frame.rotation)
+
+
+def stills(
+    path: Path, start_s: float, end_s: float, every_s: float
+) -> Iterator[tuple[float, Image]]:
+    """(time, BGR picture) about every `every_s`, for an overview of a whole game.
+
+    Only frames that are stored whole are read, the one at or before each tick, because decoding
+    two hours takes many minutes. Phones and web videos store one every 1 to 10 s, so with fewer
+    of them than ticks there are fewer pictures.
+    """
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        assert stream.time_base is not None
+        last = float("-inf")
+        for tick in range(math.ceil((end_s - start_s) / every_s)):
+            if tick:  # some formats (.ts) cannot seek back to the opening
+                at = start_s + tick * every_s
+                container.seek(int(at / stream.time_base), stream=stream)
+            frame = next(container.decode(stream), None)
+            stamp = frame.pts if frame else None
+            if frame and stamp is not None and (time := _seconds(stamp, stream)) > last:
+                last = time
+                yield time, _turn(frame.to_ndarray(format="bgr24"), frame.rotation)
 
 
 def browser_copy(src: Path, dst: Path) -> None:

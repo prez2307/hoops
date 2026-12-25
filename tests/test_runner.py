@@ -122,6 +122,7 @@ def test_failed_chunk_is_tried_three_times_then_game_continues(game: int, ctx: C
 
     def summary(c: Context) -> bytes:
         seen.append(c.read_chunks("track"))
+        assert c.settled == {0, 1, 2, 3, 4}  # so that nobody waits for the one that failed
         return b"ok"
 
     def steps(fail_at: int | None) -> list[Step]:
