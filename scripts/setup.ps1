@@ -18,6 +18,7 @@ foreach ($folder in @((Join-Path $env:USERPROFILE ".codex"), $env:CODEX_HOME)) {
 # Windows PowerShell does not stop by itself when a program fails.
 function Invoke-Checked {
     $program, $rest = $args
+    $rest = @($rest)  # one word alone would be passed letter by letter
     & $program @rest
     if ($LASTEXITCODE -ne 0) { throw "$args failed with code $LASTEXITCODE" }
 }
