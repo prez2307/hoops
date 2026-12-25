@@ -96,7 +96,7 @@ _WHO = {
 }
 
 
-def check(kind: str, question: str, rim: bool) -> str:
+def check(kind: str, question: str, frame: int, rim: bool) -> str:
     """The answer settles one event that the code and the play log left in doubt."""
     shot = (
         "made says whether the ball went down through the ring, and value is 1 for a free throw,"
@@ -111,9 +111,9 @@ def check(kind: str, question: str, rim: bool) -> str:
         else ""
     )
     return f"""{FIELD}
-The first picture is a sheet of frames around one moment, in time order. A letter is drawn at the
-feet of each player, the same letter in every frame. {close}
-We think there was a {kind} in the middle of it. {question}
+The first picture is a sheet of frames around one moment, in time order,
+each under its number. A letter is drawn at the feet of each player, the same letter in every frame. {close}
+We think there was a {kind} at about frame {frame} of the first picture. {question}
 Answer with the letters. {_WHO[kind]}
 {shot}
 Set sure to true only if the frames show it clearly. If there was no {kind}, or you cannot tell who

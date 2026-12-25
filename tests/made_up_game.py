@@ -259,7 +259,9 @@ class FakeAstra:
 
     def ShotCheck(self, prompt: str, pictures: list[Image]) -> tuple[Any, list[float]]:
         times = [when(cell) for cell in cells(pictures[0], 3)]
-        middle = times[0] + (1.0 if "shot" in prompt else 1.5)
+        told = re.search(r"at about frame (\d+)", prompt)
+        assert told
+        middle = times[int(told[1])]
         kind = re.search(r"\b(pass|steal|shot|rebound|turnover)\b", prompt)
         assert kind
         same = [said for said in LOG if said[1] == kind[1]]

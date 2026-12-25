@@ -95,7 +95,9 @@ def _question(
         shot = event.type == "shot"
         a, b = (event.t + by for by in (SHOT_S if shot else OTHER_S))
         cells: list[tuple[str, Image]] = []
+        at = 0  # the frame it happened in
         for t, image in frames(ctx.video, max(a, ctx.start_s), b, fps=SHOT_FPS):
+            at += t < event.t - 1e-6
             small = shrunk(image, CHECK_WIDTH)
             scale = small.shape[1] / image.shape[1]
             for letter, track in letters.items():
@@ -107,7 +109,7 @@ def _question(
         close = _at_the_rim(ctx, event.t, b, whole.ball, views()) if shot else []
         if close:
             pictures.append(jpeg(sheet(close, RIM_COLUMNS)))
-        return prompts.check(event.type, question, bool(close)), pictures
+        return prompts.check(event.type, question, at, bool(close)), pictures
 
     return make
 
