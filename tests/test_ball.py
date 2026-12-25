@@ -19,8 +19,8 @@ from film.vision.ball import (
 )
 from film.vision.ball_path import PathPoint, choose_path
 from film.vision.camera import Lens, View
+from tests.gym import Cam, look
 from tests.play import load
-from tests.test_camera import Cam, look
 
 Point = tuple[float, float, float]
 LEFT = (5.25, 25.0, 10.0)
