@@ -124,7 +124,10 @@ WHITE = (245, 245, 245)
 
 
 def painted_floor(
-    lane: float = 12.0, extra: tuple[float, ...] = (), white: tuple[int, int, int] = WHITE
+    lane: float = 12.0,
+    extra: tuple[float, ...] = (),
+    white: tuple[int, int, int] = WHITE,
+    threes: tuple[float, ...] = (19.75,),
 ) -> Image:
     """124 x 74 ft from (-20, -12) at 12 pixels a foot, with extra lines across at some x."""
     k = 12
@@ -146,11 +149,12 @@ def painted_floor(
         )
         cv2.rectangle(img, at(x, far), at(x + way * 19, near), white, 4)
         turn = 0 if way == 1 else 180
-        size = (round(19.75 * k), round(19.75 * k))
-        cv2.ellipse(img, at(x + way * 5.25, 25), size, turn, -90, 90, white, 4)
+        for three in threes:
+            size = (round(three * k), round(three * k))
+            cv2.ellipse(img, at(x + way * 5.25, 25), size, turn, -90, 90, white, 4)
+            for y in (25 - three, 25 + three):
+                cv2.line(img, at(x, y), at(x + way * 5.25, y), white, 4)
         cv2.ellipse(img, at(x + way * 19, 25), (6 * k, 6 * k), turn, -90, 90, white, 4)
-        for y in (5.25, 44.75):
-            cv2.line(img, at(x, y), at(x + way * 5.25, y), white, 4)
     return img
 
 
