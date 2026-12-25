@@ -17,10 +17,10 @@ REFUSED = 3  # times without an answer, while others get one, before it is the q
 
 
 class Waiting:
-    def __init__(self, answered: threading.Event, refused: tuple[Task, ...]) -> None:
+    def __init__(self, answered: threading.Event, refused: dict[Task, int]) -> None:
         self.answered = answered  # set by every answer
         # Refused and still to be done, the longest ago first: how often without any answer.
-        self.held = dict.fromkeys(refused, 1)
+        self.held = dict(refused)
         self.asking: set[Task] = set()  # at work, and likely to ask
         self.until: datetime | None = None
         self.quiet = bool(refused)  # nothing has been answered since a step had no answer at all

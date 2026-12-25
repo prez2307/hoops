@@ -4,6 +4,7 @@ import math
 import pickle
 import shutil
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -198,11 +199,15 @@ def test_from_video_to_replays(world: World, monkeypatch: pytest.MonkeyPatch) ->
     assert len(world.astra.asked) - before - 3 == others
 
 
-def test_what_astra_did_not_answer_is_asked_at_the_next_start(world: World) -> None:
+def test_what_astra_did_not_answer_is_asked_at_the_next_start(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
     world.astra.dead = [(24.0, 70.0)]
     world.astra.empty = {9}  # the looks from 9 s on
     world.astra.silent = {"Checks"}
-    world.run()
+    with pytest.raises(runner.Unanswered, match="checks"):
+        world.run()
     assert {run.state for run in world.runs().values()} == {"done"}
     assert world.runs()["anchors", 0].error and world.runs()["checks", -1].error
     assert world.astra.count("Anchors") == 6 + 2  # one of them was tried three times
@@ -248,12 +253,88 @@ def test_a_last_question_without_an_answer_holds_no_play_back(
     early = world.replays()
     assert early and early[-1].end == 60.0
     assert world.page()["reason"] == "Astra gives no answer"
-    assert world.astra.count("PlayLog") == 2 + 1 + 3  # the last ones after each of three waits
+    # Once before the second looks were answered, then again and after each of three waits.
+    assert world.astra.count("PlayLog") == 2 + 1 + 1 + 3
 
     world.astra.log_until = math.inf
     command.main(["run", str(world.game)], world.root / "data")
     assert world.replays()[-1].end > 69
     assert world.page()["state"] == "ready"
+
+
+def statuses(world: World) -> dict[float, str]:
+    return {event.t: event.status for play in world.replays() for event in play.events}
+
+
+def test_a_question_without_an_answer_does_not_stop_the_second_looks(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
+    monkeypatch.setitem(runner.LANES, "astra", 1)  # so that it is the last one asked
+    world.astra.log_until = 59.0
+    with pytest.raises(runner.Unanswered, match="log chunk 2$"):
+        world.run()
+    assert set(statuses(world).values()) == {"rewatched"}
+    names = [name for name, _ in world.astra.asked]
+    # After the first wait they come before the question that had no answer.
+    assert names[names.index("Checks") :].count("PlayLog") >= 3
+    assert len(world.astra.looked) == len(set(world.astra.looked))
+
+
+def test_a_second_look_that_was_answered_stays(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
+    monkeypatch.setattr(runner, "FIRST_PLAYS", 1)
+    # A later shot is then asked about before the first chunk's pass.
+    monkeypatch.setattr(checks, "AT_ONCE", 1)
+    monkeypatch.setitem(runner.LANES, "astra", 1)
+    world.astra.log_until = 59.0
+    shown: list[dict[float, str]] = []
+
+    def watch(step: str, chunk: int | None, state: str) -> None:
+        if (step, state) == ("replay", "done"):
+            shown.append(statuses(world))
+
+    with pytest.raises(runner.Unanswered):
+        world.run(watch)
+    first, waited = shown[:2]
+    assert "rewatched" in first.values()
+    assert "needs_review" in waited.values()  # that run asked nothing
+    seen = {t for t, status in first.items() if status == "rewatched"}
+    assert {waited[t] for t in seen} == {"rewatched"}
+
+
+def test_second_looks_without_an_answer_are_asked_again_by_serve(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.02))
+    monkeypatch.setattr(waiting, "LONGEST_OUTAGE_WAIT", timedelta(seconds=0.1))
+    world.astra.dead = [(24.0, 70.0)]
+    world.astra.silent = {"Checks"}
+    first, last = threading.Event(), threading.Event()
+    early: list[set[str]] = []
+
+    def tell(step: str, chunk: int | None, state: str) -> None:
+        if (step, state) != ("replay", "done"):
+            return
+        if not first.is_set():
+            early.append(set(statuses(world).values()))
+            first.set()
+        if "needs_review" not in statuses(world).values():
+            last.set()
+
+    monkeypatch.setattr(command, "_tell", tell)
+    command._worker(Context(world.store, world.db))(world.game)
+    assert first.wait(30) and "needs_review" in early[0]
+    until = time.monotonic() + 30
+    while world.astra.count("Checks") < 6 and time.monotonic() < until:  # it stepped aside
+        time.sleep(0.05)
+    asked = world.astra.count("Checks")
+    world.astra.silent = set()
+    assert last.wait(30)
+    assert asked >= 6
+    assert not world.runs()["checks", -1].error
 
 
 def test_a_plan_limit_in_the_second_looks_shows_the_plays_first(

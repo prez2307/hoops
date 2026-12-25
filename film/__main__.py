@@ -40,7 +40,7 @@ def _tell(step: str, chunk: int | None, state: str) -> None:
 
 def _worker(ctx: Context) -> Callable[[int], None]:
     """Works on one game at a time. What it returns adds a game, at once."""
-    games: queue.SimpleQueue[tuple[int, tuple[Task, ...]]] = queue.SimpleQueue()
+    games: queue.SimpleQueue[tuple[int, dict[Task, int]]] = queue.SimpleQueue()
 
     def work() -> None:
         while True:
@@ -58,7 +58,7 @@ def _worker(ctx: Context) -> Callable[[int], None]:
                 traceback.print_exc()
 
     threading.Thread(target=work, name="games", daemon=True).start()
-    return lambda game: games.put((game, ()))
+    return lambda game: games.put((game, {}))
 
 
 def _games(engine: Engine) -> list[int]:

@@ -81,10 +81,9 @@ def checks(ctx: Context) -> bytes:
     )
     missing = len(asked) - len(found)
     if missing:
-        # Asking all of them again at once is worth it only while something is answered.
-        raise Partial(
-            result, f"events without an answer: {missing}", again=len(found) > 0 and not ctx.shut
-        )
+        # Asking again at once is worth it only while Astra answers. The runner asks later.
+        again = len(found) > 0 and ctx.answered.is_set() and not ctx.shut
+        raise Partial(result, f"events without an answer: {missing}", again)
     return result
 
 

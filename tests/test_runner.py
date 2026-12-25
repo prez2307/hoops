@@ -419,6 +419,39 @@ def test_a_used_up_plan_shows_what_is_finished(
         assert not session.scalars(select(Run).where(Run.error.is_not(None))).all()
 
 
+def test_second_looks_go_before_a_refused_step_that_others_need(
+    game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(waiting, "OUTAGE_WAIT", timedelta(seconds=0.05))
+    monkeypatch.setattr(runner, "FIRST_PLAYS", 9)
+    asked: list[str] = []
+
+    def live(c: Context) -> bytes:
+        asked.append(f"live {c.chunk}")
+        if c.chunk == 4:
+            time.sleep(0.2)  # the last to be asked
+            raise NoAnswer("Astra gives no answer")
+        c.answered.set()
+        return b""
+
+    def check(c: Context) -> bytes:
+        if c.shut:
+            raise Partial(b"some", "events without an answer: 3", again=False)
+        asked.append("checks")
+        c.answered.set()
+        return b"all"
+
+    steps = [
+        Step("live", 1, (), True, live, lane="astra"),
+        step([], needs=("live",)),
+        Step("checks", 1, ("detect",), False, check, lane="astra"),
+    ]
+    with pytest.raises(runner.Unanswered, match="live chunk 4$"):
+        run_game(game, steps, ctx, noop)
+    assert asked[5:7] == ["checks", "live 4"]
+    assert asked.count("checks") == 1
+
+
 def test_missing_answers_are_asked_for_at_the_next_start(game: int, ctx: Context) -> None:
     asked: list[int] = []
     tracked: list[int] = []
