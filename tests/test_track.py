@@ -20,8 +20,8 @@ from film.vision.track import (
     follow_people,
     smooth,
 )
-from tests.play import load
 from tests.gym import look
+from tests.play import load
 from tests.test_events import RIMS, Ball
 
 Place = Callable[[float], tuple[float, float, float]]  # court x, y and feet off the floor
