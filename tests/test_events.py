@@ -401,8 +401,34 @@ def test_different_receivers_are_not_agreement() -> None:
 
 def test_a_new_shooter_drops_the_old_spot() -> None:
     shot = ev(1, x=15, y=15, confidence=0.4)
-    after = apply_check(shot, ShotAnswer("B", True, 2, None, True), {"B": TRACKS[2]})
-    assert (after.track, after.x, after.y) == (3, None, None)
+    after = apply_check(shot, ShotAnswer("B", True, 2, None, True), {"B": TRACKS[1]})
+    assert (after.track, after.x, after.y) == (2, None, None)
+
+
+def test_one_basket_logged_for_both_teams_is_one_basket() -> None:
+    # Hazen at 41 s: the ball path put it on a light track, Astra's log on dark number 24.
+    rule = ev(40.7, side="home", track=1, result="make", x=5, y=25, i=9)
+    logged = ev(41.0, side="away", track=4, result="make", value=2, confidence=0.8)
+    (shot,) = reconcile([rule], [logged])
+    assert (shot.t, shot.side, shot.track, shot.result, shot.value) == (40.7, "away", 4, "make", 2)
+    assert shot.x is None and doubtful(shot)
+    # The second look points at a player who is tagged as light.
+    after = apply_check(shot, ShotAnswer("B", True, 2, "A", True), {"B": TRACKS[0]})
+    assert (after.status, after.side, after.track) == ("needs_review", "away", 4)
+    assert (after.result, after.value) == ("make", 2)
+
+
+def test_an_unsure_log_does_not_move_a_shot_to_the_other_team() -> None:
+    rule = ev(1, side="home", track=1, result="make", x=5, y=25)
+    (shot,) = reconcile([rule], [ev(1.2, side="away", track=3, result="miss", confidence=0.4)])
+    assert (shot.side, shot.track, shot.result, shot.x) == ("home", 1, "make", 5)
+    assert doubtful(shot)
+
+
+def test_a_shot_joins_its_own_teams_log_before_a_nearer_one() -> None:
+    logs = [ev(1.1, side="away", track=3), ev(2, result="make", value=3)]
+    merged = reconcile([ev(1, side="home")], logs)
+    assert [(e.t, e.side, e.value) for e in merged] == [(1, "home", 3), (1.1, "away", None)]
 
 
 def test_a_pass_check_takes_passer_and_receiver() -> None:

@@ -6,7 +6,7 @@ from typing import Literal
 
 from film.domain.court import Court, End, shot_value
 from film.domain.events import WEAK
-from film.domain.types import Event, EventResult, EventType, Track
+from film.domain.types import Event, EventResult, EventType, Side, Track
 
 SURE = 0.6  # confidence below this is doubtful
 _AGREED = 0.15
@@ -26,9 +26,16 @@ class ShotAnswer:
     sure: bool
 
 
+def _other_team(a: Side, b: Side) -> bool:
+    return {a, b} == {"home", "away"}
+
+
 def _fits(a: Event, b: Event) -> bool:
-    # "other" is a side the rules (or Astra) could not tell.
-    return a.type == b.type and (a.side == b.side or "other" in (a.side, b.side))
+    # "other" is a side the rules (or Astra) could not tell. The teams shoot at opposite ends, so
+    # two shots this close in time are one, whoever each log says took it.
+    return a.type == b.type and (
+        a.type == "shot" or a.side == b.side or "other" in (a.side, b.side)
+    )
 
 
 def _merge(rule: Event, logged: Event) -> Event:
@@ -36,6 +43,18 @@ def _merge(rule: Event, logged: Event) -> Event:
         return rule
     if logged.status == "fixed":
         return replace(logged, id=rule.id)
+    if _other_team(rule.side, logged.side):
+        # Astra saw the shirt; the rules only know a track, which may be on the wrong player. The
+        # rules stay when Astra was not sure either. Both ways it is worth a second look.
+        if logged.confidence <= WEAK:
+            return replace(rule, confidence=WEAK)
+        rule = replace(rule, side=logged.side, track=logged.track, x=None, y=None)
+        return replace(
+            rule,
+            result=rule.result or logged.result,
+            value=logged.value or rule.value,
+            confidence=WEAK,
+        )
     differ = any(
         a is not None and b is not None and a != b
         for a, b in (
@@ -67,15 +86,15 @@ def _merge(rule: Event, logged: Event) -> Event:
 
 
 def reconcile(rules: list[Event], logged: list[Event]) -> list[Event]:
-    """Join the two logs one to one, nearest in time first. The rules keep time and place."""
+    """Join the two logs one to one, the same team first, then nearest in time. The rules keep time and place."""
     pairs = sorted(
-        (abs(r.t - g.t), i, j)
+        (_other_team(r.side, g.side), abs(r.t - g.t), i, j)
         for i, r in enumerate(rules)
         for j, g in enumerate(logged)
         if _fits(r, g) and abs(r.t - g.t) <= _MATCH_S
     )
     match: dict[int, int] = {}
-    for _, i, j in pairs:
+    for _, _, i, j in pairs:
         if i not in match and j not in match.values():
             match[i] = j
 
@@ -148,4 +167,8 @@ def apply_check(
     if answer.made is None or answer.value is None:
         return unsure
     result: EventResult = "make" if answer.made else "miss"
+    if _other_team(event.side, after.side):
+        # The look points at a player's letter, and which team that player is on was worked out
+        # elsewhere. A basket is not given to the other team on that alone.
+        return replace(unsure, result=result, value=answer.value)
     return replace(after, result=result, value=answer.value)
