@@ -3,7 +3,6 @@
 import math
 import shutil
 import threading
-import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -304,11 +303,16 @@ def test_commands(
     assert max(world.detector.at) < 32
     assert "track chunk 0 done" in capsys.readouterr().out
 
-    def serve(folder: Path, start: Callable[[int], None]) -> None:
-        deadline = time.monotonic() + 60
-        while world.page()["state"] != "ready" and time.monotonic() < deadline:
-            time.sleep(0.05)
+    finished = threading.Event()
 
+    def tell(step: str, chunk: int | None, state: str) -> None:
+        if (step, state) == ("replay", "done"):
+            finished.set()
+
+    def serve(folder: Path, start: Callable[[int], None]) -> None:
+        assert finished.wait(60)
+
+    monkeypatch.setattr(command, "_tell", tell)
     monkeypatch.setattr(command, "serve", serve)
     command.main(["serve"], data)
     assert world.page()["state"] == "ready"  # the unfinished game was finished

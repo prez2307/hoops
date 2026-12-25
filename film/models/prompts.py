@@ -78,6 +78,8 @@ Write down what happened, in order. Only these events:
 - steal: a player took the ball from the other team. player and team are who took it.
 - shot: a try at the basket, free throws too. player shot. result is make or miss, or null if you
   cannot see it. value is 1 for a free throw, 2 or 3 otherwise, or null if you cannot tell.
+  List every shot on its own. A miss that is put back up at once, even within a second, is a shot,
+  a rebound and another shot.
 - rebound: player got the ball after a miss.
 - turnover: a team lost the ball without a steal. player and team are who lost it.
 - whistle: the referee stopped play.
