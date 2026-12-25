@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 
-from film.domain.court import LANDMARKS, Court, landmarks, rim
+from film.domain.court import LANDMARKS, Court
 from film.domain.types import Box
 from film.vision.camera import (
     FULL_WIDTH,
@@ -29,18 +29,14 @@ from film.vision.camera import (
     View,
     best_turn,
     clean_marks,
-    floor_points,
     pixel_rays,
     project,
     px_scale,
-    refine,
     solve_marks,
-    to_pixel,
     turned,
-    typical,
     unit,
-    visible_floor,
 )
+from film.vision.paint import arc_agrees, line_check, to_crossings
 from film.vision.video import Image, frames
 
 Read = Callable[[Image], dict[str, tuple[float, float, bool]]]
@@ -54,232 +50,12 @@ FEATURES = 1500
 MIN_AGREE = 40
 AGREE_PX = 4.0
 CHECK_S = 0.5  # how often painted lines are compared
-CHECK_FT = 3.0  # how far around a line its paint is looked for
 MATCH_S = 0.06  # matching every other frame of 30 a second is enough; the rest are smoothed in
 GAP_S = 1.0
-UNCHECKED_FT = 4.0  # least error claimed when no paint could be compared within 2 s
+UNCHECKED_FT = 4.0  # least error claimed when no paint could be compared, or nothing else vouches
 LOST_S = 5.0
-LINE_LEVEL = 4.0  # grey levels a painted line stands out from the floor beside it
 MIN_PAINT = 2.0  # with less than this on the marked frames, a floor's lines cannot be checked
 SAME_PAINT = 0.7  # share of the marked frames' line strength that a right view still has
-ARC_FT = 0.5  # paint this near to where the three-point line is drawn is taken to be it
-ARC_SHARE = 0.6  # share of the three-point line that must be there, over the marked frames
-MISREAD_FT = 0.9  # a mark this far from where the painted three-point line puts it was misread
-
-
-# --- Painted lines
-
-
-# (axis, at, start, end): axis 0 is a line across the court at x = at, axis 1 along it at y = at.
-def _court_lines(court: Court) -> list[tuple[int, float, float, float]]:
-    lane = (court.width - court.lane) / 2, (court.width + court.lane) / 2
-    out = [(1, 0.0, 0.0, court.length), (1, court.width, 0.0, court.length)]
-    out.append((0, court.length / 2, 0.0, court.width))
-    for base, ft in ((0.0, court.ft_line), (court.length, court.length - court.ft_line)):
-        out += [(0, base, 0.0, court.width), (0, ft, *lane)]
-        out += [(1, y, min(base, ft), max(base, ft)) for y in lane]
-    return out
-
-
-_LINE_STEP = 0.05  # feet between the places a line is tried
-
-
-@dataclass
-class _Line:
-    """One court line in one picture, tried at many places near where the view puts it."""
-
-    axis: int
-    at: float
-    start: float  # the stretch of the line in the picture
-    end: float
-    offs: npt.NDArray[np.floating]  # feet, the places tried
-    score: Floats  # grey levels it stands out by, for each place of its start and of its end
-    clear: bool
-
-    def best(self, along: float) -> float:
-        """Feet from the view's line to the painted one, at a place along it."""
-        a, b = np.unravel_index(self.score.argmax(), self.score.shape)
-        share = (along - self.start) / (self.end - self.start)
-        return float(self.offs[a] + share * (self.offs[b] - self.offs[a]))
-
-
-def _lines_in(view: View, gray: Image, reach: float) -> list[_Line]:
-    """The straight court lines in the picture that are thick enough to see."""
-    lens = view.lens
-    size = np.array([gray.shape[1], gray.shape[0]])
-    shrink = size[0] / lens.size[0]
-    tries = round(reach / _LINE_STEP)
-    out = []
-    for axis, at, start, end in _court_lines(lens.court):
-
-        def pixels(offs: Any, along: Any, axis: int = axis, at: float = at) -> Any:
-            spots = np.zeros((len(along), len(offs), 3))
-            spots[..., axis], spots[..., 1 - axis] = at + offs, along[:, None]
-            px = project(lens.position, lens.k1, lens.size, view.f, view.rot, spots) * shrink
-            return np.nan_to_num(px, nan=-1e6)
-
-        along = np.linspace(start, end, round((end - start) * 3))
-        middle = pixels(np.array([0.0, 0.5]), along)
-        inside = np.all((middle[:, 0] >= 2) & (middle[:, 0] < size - 2), axis=1)
-        along, middle = along[inside], middle[inside]
-        if len(along) < 12 or np.linalg.norm(middle[-1, 0] - middle[0, 0]) < 0.04 * size[0]:
-            continue
-        # A line stands out from the floor on both sides of it: 3 in away, or 1.5 pixels when
-        # it is so far that 3 in is less.
-        foot = 2 * np.median(np.linalg.norm(middle[:, 1] - middle[:, 0], axis=1))
-        side = max(0.25, 1.5 / foot)
-        if side > 1.0:
-            continue
-        beside = math.ceil(side / _LINE_STEP)
-        offs = np.arange(-tries - beside, tries + beside + 1) * _LINE_STEP
-        px = pixels(offs, along).astype(np.float32)
-        light = cv2.remap(gray, px[..., 0], px[..., 1], cv2.INTER_LINEAR).astype(np.float64)
-        here = light[:, beside:-beside]
-        left, right = here - light[:, : -2 * beside], here - light[:, 2 * beside :]
-        # Its two ends may be off by different amounts, and people may stand on part of it.
-        share = (along - along[0]) / (along[-1] - along[0])
-        ends = np.arange(0, 2 * tries + 1, 2)  # 0.1 ft apart
-        a, b = np.meshgrid(ends, ends, indexing="ij")
-        which = np.rint(a[..., None] * (1 - share) + b[..., None] * share).astype(int)
-        scores = [
-            np.clip(rise, 0, 25)[np.arange(len(along)), which].mean(-1)
-            for rise in (np.minimum(left, right), np.minimum(-left, -right))  # light, dark paint
-        ]
-        score = max(scores, key=lambda one: float(one.max()))
-        usual = float(np.median(score))
-        clear = bool(score.max() > max(LINE_LEVEL, 2 * usual))
-        places = (ends - tries) * _LINE_STEP
-        out.append(_Line(axis, at, along[0], along[-1], places, score, clear))
-    return out
-
-
-def _to_crossings(marks: Marks, view: View, gray: Image) -> Marks:
-    """Each floor mark moved to where two painted lines cross, if that is close to the reading.
-
-    The whole length of both lines is used, so a player on the corner itself does not matter.
-    """
-    lines = [line for line in _lines_in(view, gray, 1.5) if line.clear]
-    out, where = dict(marks), landmarks(view.lens.court)
-    for name, spot in marks.items():
-        x, y, z = where[name]
-        across = [n for n in lines if n.axis == 0 and n.at == x and n.start - 5 <= y <= n.end + 5]
-        down = [n for n in lines if n.axis == 1 and n.at == y and n.start - 5 <= x <= n.end + 5]
-        if z == 0 and across and down:
-            px = to_pixel(view, (x + across[0].best(y), y + down[0].best(x), 0.0))
-            if math.dist(px, spot) <= 2 * MAX_MISS * px_scale(view.lens.size):
-                out[name] = px
-    return out
-
-
-# Feet the lines of one axis are moved by, and how much more for each foot along them.
-_SHIFTS, _LEANS = (
-    one.ravel()
-    for one in np.meshgrid(np.arange(-25, 26) / 10, np.linspace(-0.08, 0.08, 17), indexing="ij")
-)
-
-
-def _line_check(view: View, gray: Image) -> tuple[float, float] | None:
-    """Feet the painted court is from the drawn one, and how strongly the paint says so.
-
-    All lines of one axis move together, as one wrong line is easy to find in a crowd and a
-    whole wrong court is not. None when no line should be visible.
-    """
-    lines = _lines_in(view, gray, CHECK_FT)
-    px = visible_floor(view.lens, view.f, view.rot)
-    if not lines or not len(px):
-        return None
-    floor = floor_points(view.lens, view.f, view.rot, px)
-    square = strength = 0.0
-    for axis in (0, 1):
-        along = floor[:, 1 - axis]
-        total = np.zeros(len(_SHIFTS))
-        for line in (line for line in lines if line.axis == axis):
-            stands_out = np.clip(line.score - 1.5 * np.median(line.score), 0, 10)
-            start, end = (
-                np.rint((_SHIFTS + _LEANS * (place - along.mean()) + CHECK_FT) * 10).astype(int)
-                for place in (line.start, line.end)
-            )
-            inside = (np.minimum(start, end) >= 0) & (np.maximum(start, end) < len(line.offs))
-            near = cv2.dilate(stands_out, np.ones((3, 3)))
-            total[inside] += near[start[inside], end[inside]]
-        off = _SHIFTS[:, None] + _LEANS[:, None] * (along - along.mean())
-        off = (off**2).mean(1)
-        # Of moves that fit about as well, the least: along a lone line nothing can be told.
-        square += float(off[total >= 0.95 * total.max()].min())
-        strength += float(total.max())
-    return math.sqrt(square), strength / len(lines)
-
-
-def _three_point_lines(court: Court) -> tuple[Floats, Floats]:
-    """Points twice a foot along both three-point lines, and the way across the line at each."""
-    angle = np.linspace(-math.pi / 2, math.pi / 2, round(2 * math.pi * court.three))
-    across = np.stack([np.cos(angle), np.sin(angle)], 1)
-    rim_in = rim("left")[0]
-    spots = [[rim_in, court.width / 2] + court.three * across]
-    ways = [across]
-    for side in (-1.0, 1.0):  # beside the basket it runs straight to the baseline
-        depth = np.arange(0, rim_in, 0.5)
-        spots.append(
-            np.stack([depth, np.full(len(depth), court.width / 2 + side * court.three)], 1)
-        )
-        ways.append(np.tile([0.0, side], (len(depth), 1)))
-    spot, way = np.concatenate(spots), np.concatenate(ways)
-    return (
-        np.concatenate([spot, [court.length, 0] + spot * [-1, 1]]),
-        np.concatenate([way, way * [-1, 1]]),
-    )
-
-
-def _arc_paint(view: View, gray: Image, people: list[Box]) -> tuple[float, Floats, Floats] | None:
-    """The share of the three-point line that is painted where it should be, and its paint.
-
-    The paint is the pixels it was seen at and the court points it stands for, up to a foot
-    out. No mark but the line's top is ever read, so it tells a right court from one that merely
-    fits its own marks. None when too little of it is in the picture and not behind people.
-    """
-    lens = view.lens
-    size = np.array([gray.shape[1], gray.shape[0]])
-    shrink = size[0] / lens.size[0]
-    spots, ways = _three_point_lines(lens.court)
-
-    def pixels(offs: Any) -> Any:
-        flat = spots[:, None] + offs[..., None] * ways[:, None]
-        xyz = np.concatenate([flat, np.zeros_like(flat[..., :1])], -1)
-        px = project(lens.position, lens.k1, lens.size, view.f, view.rot, xyz) * shrink
-        return np.nan_to_num(px, nan=-1e6)
-
-    middle = pixels(np.tile([0.0, 0.5], (len(spots), 1)))
-    foot = 2 * np.linalg.norm(middle[:, 1] - middle[:, 0], axis=1)
-    beside = np.maximum(0.25, 1.5 / np.maximum(foot, 1e-6))[:, None]
-    here = middle[:, 0]
-    seen = np.all((here >= 2) & (here < size - 2), axis=1) & (beside[:, 0] <= 1)
-    for box in people:
-        low, high = np.array([box.x1, box.y1]) * shrink, np.array([box.x2, box.y2]) * shrink
-        seen &= ~np.all((here >= low) & (here <= high), axis=1)
-    if seen.sum() < 20:
-        return None
-
-    def light(offs: Any) -> Any:
-        px = pixels(offs)[seen].astype(np.float32)
-        return cv2.remap(gray, px[..., 0], px[..., 1], cv2.INTER_LINEAR).astype(np.float64)
-
-    offs = np.tile(np.arange(-30, 31) / 10, (len(spots), 1))
-    line = light(offs)
-    left, right = line - light(offs - beside), line - light(offs + beside)
-    best: tuple[float, Floats, Floats] = (0.0, np.zeros((0, 2)), np.zeros((0, 3)))
-    near = np.abs(offs[0]) <= 1.0
-    for rise in (np.minimum(left, right), np.minimum(-left, -right)):  # light, dark paint
-        clear = rise > max(LINE_LEVEL, 2 * float(np.median(np.clip(rise, 0, None))))
-        share = float((clear & (np.abs(offs[0]) <= ARC_FT)).any(1).mean())
-        if share > best[0]:
-            strongest = offs[0][near][rise[:, near].argmax(1)]
-            every = np.zeros((len(spots), 1))
-            every[seen, 0] = strongest
-            px = pixels(every)[:, 0] / shrink
-            there = clear[:, near].any(1)
-            flat = np.concatenate([spots, np.zeros((len(spots), 1))], 1)
-            best = (share, px[seen][there], flat[seen][there])
-    return best
 
 
 # --- Matching pictures by their background
@@ -334,8 +110,6 @@ def _warp(a: Floats, b: Floats, size: tuple[int, int]) -> tuple[Floats, npt.NDAr
 
 
 # --- Finding marks
-
-_COURT = Court()
 
 
 @dataclass
@@ -451,7 +225,7 @@ def _agreeing(shots: dict[float, _Shot]) -> tuple[dict[float, Marks], set[float]
 
 
 def find_marks(
-    video: Path, times: list[float], read: Read, court: Court = _COURT
+    video: Path, times: list[float], read: Read, court: Court | None = None
 ) -> dict[float, Marks]:
     """Court marks in a few sharp frames, each agreeing with another; empty when none do.
 
@@ -463,11 +237,10 @@ def find_marks(
     joined: dict[float, Marks] = {}
     backed: set[float] = set()
     for _ in range(ROUNDS):
-        picks = (
-            [left[i] for i in np.unique(np.linspace(0, len(left) - 1, READS).round().astype(int))]
-            if left
-            else []
-        )
+        if not left:
+            break
+        at = np.linspace(0, len(left) - 1, READS).round().astype(int)
+        picks = [left[i] for i in np.unique(at)]
         left = [t for t in left if t not in picks]
         for t in picks:
             sharp = _sharpest(video, t)
@@ -490,9 +263,9 @@ def find_marks(
     joined = {t: marks for t, marks in joined.items() if t in backed}
     # A first solve says which painted lines are where, and the lines are sharper than a reading.
     size = shots[next(iter(joined))].size
-    _, views = solve_marks(joined, size, court)
+    _, views = solve_marks(joined, size, court or Court())
     return {
-        t: _to_crossings(marks, views[t], shots[t].gray) if math.isfinite(views[t].f) else marks
+        t: to_crossings(marks, views[t], shots[t].gray) if math.isfinite(views[t].f) else marks
         for t, marks in sorted(joined.items())
     }
 
@@ -620,17 +393,8 @@ def _smooth(times: Floats, values: Floats) -> tuple[Floats, Floats]:
 
 def _aim_error(view: View, angle: float) -> float:
     """Typical feet on the visible floor for a view turned or zoomed wrongly by `angle`."""
-    px = visible_floor(view.lens, view.f, view.rot)
-    if not len(px):
-        return math.inf
-    here = floor_points(view.lens, view.f, view.rot, px)
-    total = 0.0
-    for axis in range(4):
-        d = np.zeros(4)
-        d[axis] = angle
-        moved = floor_points(view.lens, view.f * math.exp(d[0]), turned(d[1:], view.rot), px)
-        total += float(np.nanmean(((moved - here) ** 2).sum(1)))
-    return math.sqrt(total)
+    turned_wrong = replace(view, spread=np.diag([0.0] * 4 + [angle**2] * 4))
+    return turned_wrong.usual_error
 
 
 def _apart(a: View, b: View) -> float:
@@ -639,96 +403,53 @@ def _apart(a: View, b: View) -> float:
     return turn * b.f / b.lens.size[0] + abs(math.log(a.f / b.f))
 
 
-def _unlike_the_paint(views: list[View], paint: list[tuple[Floats, Floats]]) -> list[float]:
-    """Feet each marked view's floor moves when its painted three-point line has a say too.
+def judge(video: Path, marked: dict[float, View]) -> dict[float, View]:
+    """The views of one `solve_marks`, checked against the painted three-point line.
 
-    Infinite when that shows a mark to be misread. There are only a few marks, so the solve bends
-    to fit a wrong one; a hundred points of paint do not.
+    Do this once for each solve and give the result to every `follow`. A view the marks prove
+    keeps its error if the paint agrees, and claims at least 4 ft if none is found. One they do
+    not prove needs the paint to agree, and claims at least 4 ft: a misread mark bends the camera
+    towards itself, and the line at one end says little about the other. Paint that disagrees
+    rules out the whole solve.
     """
-    lens = views[0].lens
-    where = landmarks(lens.court)
-    start = np.zeros(4 + 4 * len(views))
-    start[:4], start[4::4] = [*lens.position, lens.k1], [math.log(view.f) for view in views]
-    fit = refine(
-        [
-            np.concatenate([list(v.marks.values()), px])
-            for v, (px, _) in zip(views, paint, strict=True)
-        ],
-        [
-            np.concatenate([[where[name] for name in v.marks], xyz])
-            for v, (_, xyz) in zip(views, paint, strict=True)
-        ],
-        lens.size,
-        start,
-        np.array([view.rot for view in views]),
-    )
-    moves = []
-    off: dict[str, list[Floats]] = {}  # each floor mark's miss, for each frame
-    for view, f, rot in zip(views, fit.f, fit.rot, strict=True):
-        px = visible_floor(lens, view.f, view.rot)
-        before, after = floor_points(lens, view.f, view.rot, px), floor_points(fit.lens, f, rot, px)
-        moves.append(typical(np.linalg.norm(after - before, axis=1)))
-        for name, spot in view.marks.items():
-            x, y, z = where[name]
-            if z == 0:
-                at = floor_points(fit.lens, f, rot, np.array([spot]))[0]
-                off.setdefault(name, []).append(at - [x, y])
-    # Averaged over the frames, unsteady reading cancels out and a wrong place does not.
-    if any(np.linalg.norm(np.mean(each, axis=0)) > MISREAD_FT for each in off.values()):
-        return [math.inf] * len(views)
-    return moves
-
-
-def _trusted(video: Path, marked: dict[float, View], people: People) -> tuple[list[_Anchor], float]:
-    """The marked frames whose court the paint bears out, and how strong their lines are.
-
-    A strength of 0 means the paint is too faint to check anything, and the marks' own word is
-    taken. Marks can fit each other and still be wrong, so paint that disagrees always wins.
-    """
-    looked = []
-    for t, view in marked.items():
-        shot = _marked_frame(video, t) if math.isfinite(view.f) else None
-        if shot:
-            lines, arc = _line_check(view, shot[0]), _arc_paint(view, shot[0], people(t))
-            looked.append((view, shot[1], lines, arc))
-    # One solve placed them all, so they are right or wrong together, and a wrong court has
-    # single frames that pass by luck.
-    arcs = [(view, arc) for view, _, _, arc in looked if arc]
-    drawn_right = bool(arcs) and float(np.mean([arc[0] for _, arc in arcs])) >= ARC_SHARE
-    off = {view.t: 0.0 for view, _ in arcs}
-    solved = [(view, arc) for view, arc in arcs if view.marks]
-    if drawn_right and solved:
-        moves = _unlike_the_paint([view for view, _ in solved], [arc[1:] for _, arc in solved])
-        off |= {view.t: move for (view, _), move in zip(solved, moves, strict=True)}
-    trusted, by_word, strengths, readable = [], [], [], False
-    for view, features, lines, arc in looked:
-        if lines and lines[1] >= MIN_PAINT:
-            readable = True
-            error = math.hypot(view.err_ft, off.get(view.t, math.inf))
-            if drawn_right and max(lines[0], error) <= OK_FT:
-                trusted.append(_anchor(replace(view, ok=True, err_ft=error), features))
-                strengths.append(lines[1])
-        elif view.ok:
-            by_word.append(_anchor(view, features))
-    if readable:
-        return trusted, float(np.median(strengths)) if strengths else 0.0
-    return by_word, 0.0
+    shots = {t: _marked_frame(video, t) for t, view in marked.items() if math.isfinite(view.f)}
+    seen = {t: (marked[t], shot[0]) for t, shot in shots.items() if shot}
+    agrees = arc_agrees(list(seen.values()))
+    out = {t: replace(view, ok=False) for t, view in marked.items()}
+    for t, (view, gray) in seen.items():
+        if agrees is False or not (view.ok or agrees) or view.err_ft > OK_FT:
+            continue
+        lines = line_check(view, gray)
+        sure = view.ok and agrees
+        out[t] = replace(
+            view,
+            ok=True,
+            err_ft=view.err_ft if sure else UNCHECKED_FT,
+            paint=lines[1] if lines else 0.0,
+        )
+    return out
 
 
 def follow(
     video: Path, marked: dict[float, View], people: People, start_s: float, end_s: float
 ) -> list[View]:
-    """A view for every frame with start_s <= time < end_s, from the frames in `marked`.
+    """A view for every frame with start_s <= time < end_s, from the ok frames in `marked`.
 
+    `marked` comes from `judge`; without it no view claims less than 4 ft.
     `people` gives the boxes at a frame's time, only for times in this stretch.
     """
-    anchors, usual = _trusted(video, marked, people)
+    anchors = []
+    for t, view in marked.items():
+        shot = _marked_frame(video, t) if view.ok else None
+        if shot:
+            anchors.append(_anchor(view, shot[1]))
+    usual = float(np.median([anchor.view.paint for anchor in anchors])) if anchors else 0.0
     times: list[float] = []
     found: list[View | None] = []
     checks: list[tuple[float, float]] = []  # time, feet the painted lines are off
     last: View | None = None
     tried = searched = checked = -math.inf
-    court = next((view.lens.court for view in marked.values()), _COURT)
+    court = next((view.lens.court for view in marked.values()), Court())
     lens = Lens(np.full(3, math.nan), 0.0, (0, 0), court)
     for t, image in frames(video, start_s, end_s):
         times.append(t)
@@ -761,7 +482,7 @@ def follow(
         last = found[-1] = view
         if t - checked >= CHECK_S:
             checked = t
-            paint = _line_check(view, small) if usual else None
+            paint = line_check(view, small) if usual >= MIN_PAINT else None
             if paint:
                 miss = paint[0] if paint[1] >= SAME_PAINT * usual else math.inf
                 checks.append((t, miss))
@@ -813,10 +534,11 @@ def _settle(
             after = bisect_left(check_times, times[i])
             beside = [m for t, m in checks[max(after - 1, 0) : after + 1] if abs(t - times[i]) <= 2]
             slack = 0.0 if own else _aim_error(view, float(angle))
-            view.err_ft = math.hypot(near.err_ft, max(beside, default=0.0), slack)
-            view.ok = view.err_ft <= OK_FT
+            added = math.hypot(max(beside, default=0.0), slack)
+            view.ok = added <= OK_FT
+            view.err_ft = math.hypot(near.err_ft, added)
             if not beside:
-                view.err_ft = math.hypot(view.err_ft, UNCHECKED_FT)
+                view.err_ft = max(view.err_ft, UNCHECKED_FT)
             out[i] = view
     return out
 
@@ -843,9 +565,9 @@ def find_again(video: Path, views: list[View], read: Read, people: People) -> li
         marks = {t: m for t, m in found.items() if t <= last_s}
         marked: dict[float, View] = {}
         if marks:
-            _, marked = solve_marks(marks, out[at].lens.size, court)
+            marked = judge(video, solve_marks(marks, out[at].lens.size, court)[1])
         fixed = 0
-        if any(math.isfinite(view.f) for view in marked.values()):
+        if any(view.ok for view in marked.values()):
             new = {
                 v.t: v
                 for v in follow(video, marked, people, start_s, math.nextafter(last_s, math.inf))

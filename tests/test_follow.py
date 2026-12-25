@@ -8,7 +8,7 @@ import pytest
 from film.domain.court import LANDMARKS, Court
 from film.domain.types import Box
 from film.vision.camera import Lens, View, floor_error, solve_marks, to_floor, to_pixel
-from film.vision.follow import find_again, find_marks, follow
+from film.vision.follow import find_again, find_marks, follow, judge
 from film.vision.video import Image
 from tests.gym import (
     AWAY,
@@ -27,12 +27,18 @@ from tests.test_video import write
 
 
 def solve_video(video: CamVideo, times: list[float]) -> dict[float, View]:
-    return solve_marks(find_marks(video.path, times, video.read), SMALL, Court())[1]
+    marks = find_marks(video.path, times, video.read)
+    return judge(video.path, solve_marks(marks, SMALL, Court())[1])
 
 
 @pytest.fixture(scope="module")
 def cam_video(tmp_path_factory: pytest.TempPathFactory) -> CamVideo:
     return film(tmp_path_factory.mktemp("steady"), SWEEP, lambda t: HOME)
+
+
+@pytest.fixture(scope="module")
+def cam_marked(cam_video: CamVideo) -> dict[float, View]:
+    return solve_video(cam_video, SPREAD)
 
 
 @pytest.fixture(scope="module")
@@ -102,8 +108,8 @@ def test_one_bad_point_is_outvoted(cam_video: CamVideo) -> None:
             assert math.dist(found["left_ft_near"], true) < 3
 
 
-def test_views_follow_the_camera(cam_video: CamVideo) -> None:
-    views = follow(cam_video.path, solve_video(cam_video, SPREAD), cam_video.people, 0.0, 7.0)
+def test_views_follow_the_camera(cam_video: CamVideo, cam_marked: dict[float, View]) -> None:
+    views = follow(cam_video.path, cam_marked, cam_video.people, 0.0, 7.0)
     assert len(views) == 70
     assert all(view.ok for view in views)
     assert max(floor_miss(view, cam_video.near(view.t)) for view in views) < 1.5
@@ -135,15 +141,16 @@ def test_a_scoreboard_on_the_picture_is_not_a_match(cam_video: CamVideo, tmp_pat
     assert [view.ok for view in views] == [True] * 10 + [False] * 10
 
 
-def test_short_gaps_are_filled_and_long_ones_are_not(cam_video: CamVideo) -> None:
-    marked = solve_video(cam_video, SPREAD)
+def test_short_gaps_are_filled_and_long_ones_are_not(
+    cam_video: CamVideo, cam_marked: dict[float, View]
+) -> None:
     everything = [Box(0, 0, *SMALL, 0.9, "player")]
 
     def people(t: float) -> list[Box]:
         hidden = 1.0 <= t < 1.6 or 4.0 <= t < 5.5
         return everything if hidden else cam_video.people(t)
 
-    views = follow(cam_video.path, marked, people, 0.0, 7.0)
+    views = follow(cam_video.path, cam_marked, people, 0.0, 7.0)
     assert all(view.ok for view in views if view.t < 4.0 or view.t >= 5.5)
     assert not any(view.ok for view in views if 4.0 <= view.t < 5.5)
     filled = [view for view in views if 1.0 <= view.t < 1.6]
@@ -159,7 +166,7 @@ def test_a_nudged_tripod_is_not_trusted(tmp_path: Path) -> None:
     # Four feet along the sideline: the far wall still matches, the floor no longer fits.
     nudged = HOME + [4.0, 0.0, 0.0]
     video = film(tmp_path, 3, lambda t: HOME if t < 1 else nudged)
-    marked = {0.0: replace(video.near(0.0), err_ft=0.1)}
+    marked = judge(video.path, {0.0: replace(video.near(0.0), err_ft=0.1)})
     views = follow(video.path, marked, video.people, 1.0, 3.0)
     for view in views:
         assert not view.ok or floor_miss(view, video.near(view.t)) < 2 * view.err_ft
@@ -176,6 +183,20 @@ def test_court_is_found_again_after_the_camera_moves(
     assert np.linalg.norm(late[20].lens.position - AWAY) < 1.5
     assert np.linalg.norm(again[20].lens.position - HOME) < 1.5
     assert max(floor_miss(v, video.near(v.t)) for v in again if v.ok) < 1.5
+
+
+def test_people_are_asked_for_only_in_the_stretch(
+    cam_video: CamVideo, cam_marked: dict[float, View]
+) -> None:
+    asked: list[float] = []
+
+    def people(t: float) -> list[Box]:
+        asked.append(t)
+        return cam_video.people(t)
+
+    views = follow(cam_video.path, cam_marked, people, 3.0, 4.0)
+    assert all(view.ok for view in views)
+    assert asked and all(3.0 <= t < 4.0 for t in asked)
 
 
 def test_a_frame_that_nothing_backs_is_not_returned(cam_video: CamVideo) -> None:

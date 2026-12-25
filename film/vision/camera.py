@@ -8,6 +8,7 @@ to the marked ones by its background (`follow.py`). Without `ok` a view gives no
 
 import math
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -41,11 +42,11 @@ class Lens:
 class View:
     """One frame's camera.
 
-    `ok` promises that something besides the solve's own arithmetic supports this view: spare
-    marks or painted lines, and never evidence against it. `err_ft` is the typical floor error
-    over the picture, about one standard deviation; the far corners are worse, which
-    `floor_error` works out per pixel. A view can be ok with a large `err_ft` (4 ft or more) when
-    the floor's paint is too faint to check it: treat positions from it as guesses.
+    `ok` promises that spare marks or the painted three-point line support this view, and that
+    no paint speaks against it. `err_ft` is the typical floor error over the picture, about one
+    standard deviation; the far corners are worse, which `floor_error` works out per pixel. An
+    `err_ft` of 4 ft or more says only one of the two supports it, or that the floor could not
+    be compared: treat positions from it as guesses.
     """
 
     t: float
@@ -54,10 +55,15 @@ class View:
     rot: Floats  # court to camera (right, down, ahead). Mirrors, as court y runs towards us
     ok: bool
     err_ft: float
-    marks: Marks = field(default_factory=dict)  # what it was solved from, if it was
     # How position, k1, log f and turn may be wrong together. Only its shape counts, as err_ft
     # has the size.
     spread: Floats | None = None
+    paint: float = 0.0  # how strongly the painted lines stood out, for a judged marked frame
+
+    @cached_property
+    def usual_error(self) -> float:
+        """Typical feet on the visible floor for errors as in `spread`, worked out once."""
+        return typical(_error_at(self, visible_floor(self.lens, self.f, self.rot)))
 
 
 # --- Pixels and court
@@ -133,9 +139,8 @@ def floor_error(view: View, px: tuple[float, float], pixel_error: float = 2.0) -
     camera = view.err_ft
     if view.spread is not None:
         here = _error_at(view, np.array([px], float))[0]
-        usual = typical(_error_at(view, visible_floor(view.lens, view.f, view.rot)))
-        if usual > 0:
-            camera *= here / usual
+        if 0 < view.usual_error < math.inf:
+            camera *= here / view.usual_error
     return math.hypot(np.linalg.norm(spots[1:] - spots[0], axis=1).max(), 2 * camera)
 
 
@@ -150,15 +155,14 @@ def _error_at(view: View, px: Floats) -> Floats:
     assert view.spread is not None
     lens, f, rot = view.lens, view.f, view.rot
     here = floor_points(lens, f, rot, px)
-    moved = []
     step = 1e-5
-    for i in range(8):
-        d = np.zeros(8)
-        d[i] = step
-        other = replace(lens, position=lens.position + d[:3], k1=lens.k1 + d[3])
-        there = floor_points(other, f * math.exp(d[4]), turned(d[5:], rot), px)
-        moved.append((there - here) / step)
-    slope = np.stack(moved, -1)  # point, axis, parameter
+    bent = floor_points(replace(lens, k1=lens.k1 + step), f, rot, px)
+    zoomed = floor_points(lens, f * math.exp(step), rot, px)
+    turns = floor_points(lens, f, turned(np.eye(3) * step, rot), px)
+    slope = np.zeros((len(px), 2, 8))  # pixel, axis, parameter
+    slope[:, 0, 0] = slope[:, 1, 1] = 1.0  # a camera moved sideways moves the floor as much
+    slope[..., 2] = (here - lens.position[:2]) / lens.position[2]
+    slope[..., 3:] = np.stack([(one - here) / step for one in (bent, zoomed, *turns)], -1)
     return np.asarray(np.sqrt(np.einsum("nai,ij,naj->n", slope, view.spread, slope)))
 
 
@@ -237,13 +241,13 @@ def _fit(seen: list[Floats], world: list[Floats], size: tuple[int, int]) -> _Fit
         p0 = np.zeros(4 + 4 * len(seen))
         p0[:3] = _STANDS[stand]
         p0[4::4] = np.log([zoom[stand] for zoom in zooms])
-        tried.append(refine(seen, world, size, p0, np.array([turn[stand] for turn in turns])))
+        tried.append(_refine(seen, world, size, p0, np.array([turn[stand] for turn in turns])))
         if tried[-1].cost < 0.5 * soft**2 * sum(map(len, seen)):
             break  # as good as the reading itself, no better start to look for
     return min(tried, key=lambda one: one.cost)
 
 
-def refine(
+def _refine(
     seen: list[Floats], world: list[Floats], size: tuple[int, int], p0: Floats, rot0: Floats
 ) -> _Fit:
     """The best fit near a start: position, k1, then log f and a turn away from rot0 per frame."""
@@ -363,7 +367,7 @@ def _reliance(fit: _Fit, use: list[Marks]) -> Floats:
             return np.full(len(use), math.inf)
         start = np.zeros(4 + 4 * len(kept))
         start[:4], start[4::4] = [*fit.lens.position, fit.lens.k1], np.log(fit.f[kept])
-        other = refine(
+        other = _refine(
             [np.array(list(rest[i].values())) for i in kept],
             [np.array([where[n] for n in rest[i]]) for i in kept],
             size,
@@ -384,7 +388,7 @@ def solve_marks(
 
     A view is ok when the marks alone prove it: hoop and floor both read, and no single mark or
     painted line that everything rests on. A solved view that is not ok still has its focal
-    length, and `follow` accepts it if the painted floor bears it out. Frames left out have nan.
+    length, and `judge` accepts it as a guess if the paint agrees. Frames left out have nan.
     """
     limit = MAX_MISS * px_scale(size)
     nowhere = Lens(np.full(3, math.nan), 0.0, size, court)
@@ -429,10 +433,8 @@ def solve_marks(
             which = [0, 1, 2, 3, *range(4 + 4 * i, 8 + 4 * i)]
             view = replace(views[t], f=float(fit.f[i]), rot=fit.rot[i], lens=fit.lens)
             view.spread = fit.cov[np.ix_(which, which)]
-            px = visible_floor(view.lens, view.f, view.rot)
-            view.err_ft = typical(_error_at(view, px)) if np.isfinite(fit.cov).all() else math.inf
+            view.err_ft = view.usual_error if np.isfinite(fit.cov).all() else math.inf
             view.ok = hoop and max(view.err_ft, float(needs[i])) <= OK_FT
-            view.marks = use[t]
             views[t] = view
         return fit.lens, {t: replace(view, lens=fit.lens) for t, view in views.items()}
     return nowhere, views
