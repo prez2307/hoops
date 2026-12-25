@@ -169,6 +169,12 @@ def test_flight_with_one_loose_end_has_no_height(shot: Shot) -> None:
     assert all(p.z is None and p.err_ft > 3 and not p.seen for p in pts)
 
 
+def test_a_flight_that_misses_its_own_end_has_no_height(shot: Shot) -> None:
+    x, y, z = shot.rim.xyz
+    elsewhere = Contact("hands", (x + 6.0, y + 6.0, z), 2.0)
+    assert all(p.z is None for p in fly(shot.pixels, shot.hands, elsewhere, shot.views))
+
+
 def test_slow_motion_uses_the_playback_rate() -> None:
     slow = Shot(rate=0.5)
     pts = fly(slow.pixels, slow.hands, slow.rim, slow.views, rate=0.5)
@@ -388,6 +394,60 @@ def test_a_wide_airball_is_a_shot_and_not_a_steal(seed: int) -> None:
     found = play.events(play.run())
     assert found[0][:2] == ("shot", 1) and found[0][2] != "make"
     assert "steal" not in [kind for kind, *_ in found]
+
+
+def test_an_airball_by_the_rim_is_left_to_astra() -> None:
+    arc = thrown(HANDS, (7.5, 29.0, 10.0), 1.0, 2.1)
+    down = next(t for t in np.arange(2.1, 4, 0.005) if arc(t)[2] <= 5.0)
+    x, y, _ = arc(down)
+    truth = pieces((1.0, made().truth), (down, arc), (9.0, still(x, y, 4.5)))
+    spots = SPOTS | {1: SHOOTER, 3: (x + 0.8, y + 0.5)}
+
+    def holder(t: float) -> int | None:
+        return 1 if t < 1 else 3 if t > down else None
+
+    for seed in range(4):
+        play = Play(5.0, truth, spots, holder, (0.1, 1.6, 3.1, 4.6), 0.25, seed=seed)
+        shot_event = play.events(play.run())[0]
+        assert shot_event[:2] == ("shot", 1)
+        assert shot_event[2:] in ((None, False), ("miss", False)), shot_event
+
+
+def quick_catch(seed: int) -> Play:
+    """A make from anywhere, in the hands of 3 at any height 0.1 to 0.6 s after the rim. He stands
+    in the camera's line; some finds are missing, and all of them for a while around the rim."""
+    rng = np.random.default_rng(seed)
+    turn, far = rng.uniform(-1.2, 0.9), rng.uniform(5, 26)
+    x, y = 5.25 + far * math.cos(turn), 25 + far * math.sin(turn)
+    hand = (x - 0.8 * math.cos(turn), y - 0.8 * math.sin(turn), rng.uniform(6.5, 8.5))
+    rim = 1.6 + 0.018 * far + rng.uniform(0, 0.2)
+    got = rim + rng.uniform(0.1, 0.6)
+    drop = thrown(LEFT, (*(LEFT[:2] + rng.normal(0, 0.3, 2)), 2.0), rim, rim + 0.6)
+    end = drop(got)
+    truth = pieces((1.0, still(*hand)), (rim, thrown(hand, LEFT, 1.0, rim)), (got, drop))
+    truth = pieces((got, truth), (9.0, still(end[0], end[1], max(end[2], 3.5))))
+    ray = np.array(LEFT[:2]) - CAM.position[:2]
+    beside = np.array(end[:2]) + rng.uniform(-3, 4) * ray / np.linalg.norm(ray)
+    spots = SPOTS | {1: (x, y), 3: (max(0.5, float(beside[0])), float(beside[1]))}
+
+    def holder(t: float) -> int | None:
+        return 1 if t < 1 else 3 if t > got else None
+
+    missed = rng.uniform(0.1, 0.5)
+    play = Play(4.0, truth, spots, holder, (0.1, 1.6, 3.1), missed, seed=seed)
+    hidden = rim - rng.uniform(0, 0.15), rim + rng.uniform(0, 0.3)
+    for t in play.candidates:
+        if hidden[0] < t < hidden[1]:
+            play.candidates[t] = []
+    return play
+
+
+def test_a_make_caught_soon_after_the_rim_never_has_a_sure_result() -> None:
+    # About 1 play in 1,300 went wrong before: 583 is one, and 601 if a flight may miss its end.
+    for seed in range(500, 650):
+        play = quick_catch(seed)
+        found = play.events(play.run())
+        assert not any(result and sure for _, _, result, sure in found), (seed, found)
 
 
 def test_astra_naming_a_holder_while_the_shot_flies_does_not_end_it() -> None:

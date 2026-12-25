@@ -199,6 +199,8 @@ def fly(
     ties = [(t, tie) for t, end, hint in both if (tie := end or hint)]
     arc = _arc(sight, range(len(points)), ties)
     lost = not all(_over_court(*arc.at(t)[:2]) for t in sight.t)
+    # The fit may write an end off like any false find. Then this was not one flight.
+    joined = all(math.dist(arc.at(t), tie.xyz) <= 2 * tie.err_ft for t, tie in ties)
     out = []
     for i, (t, _, _, seen) in enumerate(points):
         x, y, z = (float(v) for v in arc.at(t * rate))
@@ -216,7 +218,7 @@ def fly(
                 float(np.interp(t * rate, [s for s, _ in ties], one))
                 for one in zip(*known, strict=True)
             )
-        tied = not lost and None not in ends and arc.off <= MAX_MISS / 2
+        tied = not lost and None not in ends and joined and arc.off <= MAX_MISS / 2
         sure = tied and err <= UNSURE_FT
         # Most of the error is along the camera's line, which hardly moves the height.
         high = math.hypot(math.sqrt(arc.spread(t * rate)[2, 2]), camera) <= UNSURE_FT
@@ -859,6 +861,11 @@ def ball_track(
                 touched = seg.end_at and seg.end_at.kind in ("rim", "board")
                 if guessed or (touched and point.t == flown[-1].t):
                     point = replace(point, z=None, err_ft=max(point.err_ft, GUESS_FT), seen=False)
+                # One camera cannot tell a ball by the rim from one a few feet before or behind it.
+                if point.z is not None and any(
+                    math.dist((point.x, point.y, point.z), rim) <= NEAR_RIM for rim in rims.values()
+                ):
+                    point = replace(point, err_ft=max(point.err_ft, NEAR_RIM))
                 old = flights.get(point.t)
                 # Two flights share the touch between them; the surer one places it.
                 if old is None or point.err_ft < old.err_ft:
