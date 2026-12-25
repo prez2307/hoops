@@ -40,7 +40,7 @@ DRIBBLE_S = 1.5  # bounces further apart are separate dribbles
 FLIGHT_S = 3.0  # nothing thrown indoors flies longer
 DOUBT_S = 0.5  # around an Astra mark that no path can reach
 
-PASS_SPEED = 20.0  # feet a second that even a slow pass covers
+PASS_SPEED = 30.0  # feet a second an ordinary pass covers
 NEAR_RIM = 6.0  # a throw coming down this close to a rim is a shot
 BREAK_COST = 20.0  # how much better two arcs must fit than one
 MAX_MISS = 9.0  # a find this many squared errors off counts no more: it may be a false one
@@ -182,26 +182,14 @@ def fly(
     end_at: Contact | None,
     views: Sequence[View],
     rate: float = 1.0,
+    hints: tuple[Contact | None, Contact | None] = (None, None),
 ) -> list[BallPoint]:
     """One free flight, touching `start_at` at the first point's time and `end_at` at the last's.
 
-    `rate` is the playback speed, 0.5 in half-speed slow motion. With a loose end the depth is a guess, so there is no height.
+    `rate` is the playback speed, 0.5 in half-speed slow motion. With a loose end the depth is a
+    guess, so there is no height; `hints` say roughly where that end is, to keep the guess sensible.
     """
-    return _flown(points, (start_at, end_at), (None, None), views, rate)
-
-
-def _over_court(x: float, y: float) -> bool:
-    return -6 <= x <= 90 and -6 <= y <= 56
-
-
-def _flown(
-    points: Sequence[PathPoint],
-    ends: tuple[Contact | None, Contact | None],
-    hints: tuple[Contact | None, Contact | None],
-    views: Sequence[View],
-    rate: float,
-) -> list[BallPoint]:
-    """`hints` say roughly where a loose end is. They keep the depth sensible, and give no height."""
+    ends = start_at, end_at
     if not points:
         return []
     sight = _Sight(points, views, rate)
@@ -236,6 +224,10 @@ def _flown(
             )
         )
     return out
+
+
+def _over_court(x: float, y: float) -> bool:
+    return -6 <= x <= 90 and -6 <= y <= 56
 
 
 # --- Who has it, and what it touched
@@ -386,9 +378,6 @@ class _Finder:
 
     def flying(self, row: int, track: int) -> bool:
         """Is the ball plainly in the air where Astra gives it to a player?"""
-        near = np.flatnonzero(self.seen & (np.abs(self.t - self.t[row]) <= 0.3))
-        if len(near) >= 6:
-            return _arc(self.sight, near, []).off < 2
         far = self.miss[track][row] > 2 * HOLD_REACH + self.spot[track][row][2]
         return bool(far or self.high[track][row] > TOP + 2)
 
@@ -447,7 +436,7 @@ class _Finder:
 
     def hands(self, hold: _Hold, row: int) -> Contact:
         """The point of the ball's ray nearest to the player."""
-        near = 1.5
+        near = max(1.5, hold.off(self.t[row]))
         x, y, err = self.spot[hold.track][row]
         miss, high = self.miss[hold.track][row], self.high[hold.track][row]
         if not math.isfinite(miss + high):
@@ -593,6 +582,11 @@ class _Finder:
             self.near_flight(a, first, nodes[1], -1)
         if b:
             self.near_flight(b, last, nodes[-2], 1)
+        # Again, now that each hold knows how far off the ball may be.
+        if a and start:
+            nodes[0] = first, (start := self.hands(a, i))
+        if b and end:
+            nodes[-1] = last, self.hands(b, j)
 
         hoop = [t for t, c in nodes if c and c.kind in ("rim", "board")]
         shot = max(hoop, default=-math.inf)
@@ -839,13 +833,8 @@ def ball_track(
                 if t not in seen_at:
                     px, py = (float(np.interp(t, times, [p[k] for p in path])) for k in (1, 2))
                     points.append((t, px, py, False))
-            flown = _flown(
-                sorted(points),
-                (seg.start_at, seg.end_at),
-                (hint(seg.start), hint(seg.end)),
-                views,
-                rate,
-            )
+            hints = hint(seg.start), hint(seg.end)
+            flown = fly(sorted(points), seg.start_at, seg.end_at, views, rate, hints)
             for point in flown:
                 # The touch itself is as much a guess: the ball may have been above or below.
                 touched = seg.end_at and seg.end_at.kind in ("rim", "board")

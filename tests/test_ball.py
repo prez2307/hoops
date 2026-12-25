@@ -481,6 +481,43 @@ def test_bank_shot_is_two_flights_joined_at_the_board() -> None:
     assert max(off(b, truth(b.t)) for b in flight) < 1.5
 
 
+def guarded_dribbler(seed: int) -> Play:
+    """1 dribbles with a guard (3) in the camera's line, then passes to 2."""
+    x, y = 24.0, 28.0
+    ray = np.array([x, y]) - CAM.position[:2]
+    gx, gy = np.array([x, y]) - 3.5 * ray / np.linalg.norm(ray)
+    start = 0.1 * (seed % 6)  # so that Astra's one mark falls anywhere in a bounce
+
+    def dribble(t: float) -> Point:
+        return x - 0.8, y + 0.8, bounce_height(t + start)
+
+    hand = (x - 0.8, y + 0.8, 3.5)
+    truth = pieces(
+        (2.6, dribble),
+        (3.0, still(*hand)),
+        (3.7, thrown(hand, (32.0, 11.0, 4.5), 3.0, 3.7)),
+        (9.0, still(32.0, 11.0, 4.5)),
+    )
+    spots = {1: (x, y), 2: (32.5, 10.5), 3: (float(gx), float(gy))}
+    return Play(5.5, truth, spots, lambda t: 1 if t < 3 else 2, (1.5, 4.3), 0.2, seed=seed)
+
+
+def test_a_guard_in_line_does_not_take_the_ball_from_a_dribbler() -> None:
+    for seed in range(24):
+        play = guarded_dribbler(seed)
+        found = play.events(play.run())
+        assert [e[:2] for e in found] == [("pass", 1)], (seed, found)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_clear_skip_pass_is_sure(seed: int) -> None:
+    a, b = (14.0, 40.0, 5.0), (26.0, 8.0, 5.0)
+    truth = pieces((1.0, still(*a)), (2.1, thrown(a, b, 1.0, 2.1)), (9.0, still(*b)))
+    spots = {1: (13.5, 40.5), 2: (26.5, 7.5)}
+    play = Play(3.5, truth, spots, lambda t: 1 if t < 1 else 2, (0.4, 2.7), 0.25, seed=seed)
+    assert play.events(play.run()) == [("pass", 1, None, True)]
+
+
 def test_a_pass_ends_in_the_other_players_hands() -> None:
     a, b = (23.0, 29.0, 4.5), (29.5, 13.0, 4.5)
     truth = pieces((1.0, still(*a)), (1.6, thrown(a, b, 1.0, 1.6)), (9.0, still(*b)))
