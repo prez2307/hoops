@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { sendGame, type Game } from '../api'
-import { gameName, plays, stepName } from '../words'
+import { didNotWork, gameName, plays, stepName, waitingFor } from '../words'
 
 type Upload = { id: number; name: string; size: number; received: number; stalled: boolean; error?: string }
 
@@ -104,7 +104,9 @@ export function Games({ games, error, uploads }: { games?: Game[]; error?: strin
               <div>
                 <h2>{gameName(game)}</h2>
                 <p className="soft">{status(game)}</p>
-                {skipped > 0 && (
+                {game.reason && <p className="unsure">{waitingFor(game.reason)}</p>}
+                {game.failed.length > 0 && <p className="unsure">{didNotWork(game.failed)}</p>}
+                {game.failed.length === 0 && skipped > 0 && (
                   <p className="unsure">{skipped === 1 ? "1 part didn't work and was" : `${skipped} parts didn't work and were`} skipped</p>
                 )}
               </div>

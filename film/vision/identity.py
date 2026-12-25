@@ -546,15 +546,17 @@ def identify(
     groups: list[list[Anchor]],
     views: Sequence[View],
     roster: Mapping[str, set[str]] | None,
-) -> tuple[dict[int, list[Position]], dict[int, str], dict[int, str | None], list[Anchor]]:
-    """One track per person, the side and the number of each track, and the looks with every
-    mark and holder under the id of the person it is on.
+) -> tuple[
+    dict[int, list[Position]], dict[int, str], dict[int, str | None], list[Anchor], dict[int, str]
+]:
+    """One track per person, the side and the number of each track, the looks with every mark and
+    holder under the id of the person it is on, and that id for each track Astra marked.
 
     `groups` are the looks of each request as Astra gave them, not chained yet. Without a camera
     nothing can be matched: the tracks come back unnamed, and no looks.
 
-    In the looks returned, `sure` is lowered on marks near two people, because what Astra says there may
-    be of the other one. A track without a mark is side "other" and has no number.
+    In the looks returned, `sure` is lowered on marks near two people, because what Astra says
+    there may be of the other one. A track without a mark is side "other" and has no number.
     """
     looks = chain(groups, views[0].lens.size[0]) if views else []
     people, who, looks = pull(tracks, looks, views)
@@ -566,6 +568,7 @@ def identify(
         {track: side.get(name, "other") for track, name in names.items()},
         {track: number.get(name) for track, name in names.items()},
         looks,
+        who,
     )
 
 

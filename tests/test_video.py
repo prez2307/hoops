@@ -7,7 +7,7 @@ import av
 import numpy as np
 import pytest
 
-from film.vision.video import browser_copy, frames, playback_rate, probe
+from film.vision.video import browser_copy, frames, playback_rate, probe, stills
 
 # 3 s of phone-like timing: starts at 0.5 s, gaps alternate 33 and 67 ms.
 TIMES = [(500 + 100 * (i // 2) + 33 * (i % 2)) / 1000 for i in range(60)]
@@ -250,3 +250,16 @@ def test_browser_copy_keeps_the_colour(
         turn(src)
     browser_copy(src, tmp_path / "c.mp4")
     assert shown(tmp_path / "c.mp4") == pytest.approx(shown(src), abs=3)
+
+
+def test_stills_are_spread_over_the_video_at_their_own_times(tmp_path: Path) -> None:
+    times = [i / 10 for i in range(200)]
+    path = write(tmp_path / "a.mp4", times)
+    found = list(stills(path, 0.0, 20.0, 5.0))
+    assert len(found) == 4
+    for tick, (t, image) in enumerate(found):
+        assert 5 * tick - 1.3 < t <= 5 * tick  # one frame in 12 is stored whole here
+        assert index_of(image) == round(t * 10)
+    # Asked for more often than there are whole frames, it gives each of them once.
+    often = [t for t, _ in stills(path, 0.0, 20.0, 0.1)]
+    assert often == sorted(set(often)) and 17 <= len(often) <= 30

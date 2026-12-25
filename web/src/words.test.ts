@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { PlayEvent, Replay } from './api'
-import { clock, nameOf, say, shirts } from './words'
+import { clock, didNotWork, nameOf, say, shirts, waitingFor } from './words'
 
 const player = (track: number, number: string | null, side: 'home' | 'away') => ({ track, number, side, path: [] })
 const players: Replay['players'] = [player(1, '23', 'home'), player(2, null, 'home'), player(3, '12', 'away'), player(4, '12', 'home')]
@@ -36,4 +36,17 @@ test('an unknown team is not called light shirts', () => {
   expect(shirts(null)).toBe('team not known')
   expect(nameOf(players, null, null)).toBe('a player')
   expect(nameOf(players, null, 'other')).toBe('a player')
+})
+
+test('what the work waits for', () => {
+  expect(waitingFor('Codex says to sign in with ChatGPT again')).toMatch(/signed in with ChatGPT/)
+  expect(waitingFor('the codex program was not found')).toMatch(/installed/)
+  expect(waitingFor('the ChatGPT plan is used up')).toMatch(/plan can be used again/)
+  expect(waitingFor('Astra gives no answer')).toMatch(/internet/)
+  expect(waitingFor('/home/me/.codex/.env exists and could hold a paid API key')).toMatch(/\.env file/)
+})
+
+test('which minutes failed', () => {
+  expect(didNotWork([[90, 150]])).toBe("1:30 to 2:30 of the video didn't work. It is tried again the next time the app starts")
+  expect(didNotWork([[0, 30], [3600, 3630]])).toMatch(/^0:00 to 0:30 and 1:00:00 to 1:00:30 of the video/)
 })

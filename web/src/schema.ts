@@ -197,6 +197,13 @@ export interface components {
              * @enum {string}
              */
             state: "waiting" | "working" | "ready";
+            /** Reason */
+            reason: string | null;
+            /** Failed */
+            failed: [
+                number,
+                number
+            ][];
             /** Steps */
             steps: components["schemas"]["StepProgress"][];
             /** Possessions */
@@ -223,6 +230,13 @@ export interface components {
              * @enum {string}
              */
             state: "waiting" | "working" | "ready";
+            /** Reason */
+            reason: string | null;
+            /** Failed */
+            failed: [
+                number,
+                number
+            ][];
             /** Steps */
             steps: components["schemas"]["StepProgress"][];
             /** Possessions */
