@@ -30,44 +30,50 @@ _FT_CIRCLE = 6.0
 _RIM_ZONE = 4.0
 
 
-def _from_baseline(x: float, end: End) -> float:
+def _from_baseline(x: float, end: End, length: float = _COURT.length) -> float:
     """Distance from an end's baseline; its own inverse, so it also places points."""
-    return x if end == "left" else _COURT.length - x
+    return x if end == "left" else length - x
 
 
 def rim(end: End) -> Point:
     return (_from_baseline(_RIM_IN, end), _MID, _RIM_HEIGHT)
 
 
-def _end_marks(end: End) -> dict[str, Point]:
-    def at(depth: float, y: float, z: float = 0.0) -> Point:
-        return (_from_baseline(depth, end), y, z)
+def _end_marks(end: End, court: Court) -> dict[str, Point]:
+    mid = court.width / 2
 
-    lane_far, lane_near = _MID - _COURT.lane / 2, _MID + _COURT.lane / 2
+    def at(depth: float, y: float, z: float = 0.0) -> Point:
+        return (_from_baseline(depth, end, court.length), y, z)
+
+    lane_far, lane_near = mid - court.lane / 2, mid + court.lane / 2
     marks = {
         "lane_far": at(0.0, lane_far),
         "lane_near": at(0.0, lane_near),
-        "ft_far": at(_COURT.ft_line, lane_far),
-        "ft_near": at(_COURT.ft_line, lane_near),
+        "ft_far": at(court.ft_line, lane_far),
+        "ft_near": at(court.ft_line, lane_near),
         "corner_far": at(0.0, 0.0),
-        "corner_near": at(0.0, _COURT.width),
-        "arc_top": at(_RIM_IN + _COURT.three, _MID),
-        "ft_circle_top": at(_COURT.ft_line + _FT_CIRCLE, _MID),
-        "rim": rim(end),
+        "corner_near": at(0.0, court.width),
+        "arc_top": at(_RIM_IN + court.three, mid),
+        "ft_circle_top": at(court.ft_line + _FT_CIRCLE, mid),
+        "rim": at(_RIM_IN, mid, _RIM_HEIGHT),
     }
-    top = _COURT.board_bottom + _COURT.board_height
-    for side, y in (("far", _MID - _BOARD_WIDTH / 2), ("near", _MID + _BOARD_WIDTH / 2)):
+    top = court.board_bottom + court.board_height
+    for side, y in (("far", mid - _BOARD_WIDTH / 2), ("near", mid + _BOARD_WIDTH / 2)):
         marks[f"board_{side}_top"] = at(_BOARD_IN, y, top)
-        marks[f"board_{side}_bottom"] = at(_BOARD_IN, y, _COURT.board_bottom)
+        marks[f"board_{side}_bottom"] = at(_BOARD_IN, y, court.board_bottom)
     return {f"{end}_{name}": point for name, point in marks.items()}
 
 
-LANDMARKS: dict[str, Point] = {
-    **_end_marks("left"),
-    **_end_marks("right"),
-    "half_far": (_COURT.length / 2, 0.0, 0.0),
-    "half_near": (_COURT.length / 2, _COURT.width, 0.0),
-}
+def landmarks(court: Court) -> dict[str, Point]:
+    return {
+        **_end_marks("left", court),
+        **_end_marks("right", court),
+        "half_far": (court.length / 2, 0.0, 0.0),
+        "half_near": (court.length / 2, court.width, 0.0),
+    }
+
+
+LANDMARKS: dict[str, Point] = landmarks(_COURT)
 
 
 def shot_value(x: float, y: float, end: End) -> tuple[int, float]:

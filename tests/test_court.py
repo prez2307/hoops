@@ -1,6 +1,6 @@
 import pytest
 
-from film.domain.court import LANDMARKS, rim, shot_value, zone
+from film.domain.court import LANDMARKS, Court, landmarks, rim, shot_value, zone
 from tests.play import load
 
 
@@ -49,3 +49,10 @@ def test_traced_play_loads():
     release = next(i for i, b in enumerate(ball) if b.state == "shot")
     assert ball[release - 1].holder == shooter.id
     assert any((b.x, b.y) == rims["left"][:2] for b in ball)
+
+
+def test_landmarks_follow_the_court_given():
+    small = landmarks(Court(length=74, board_bottom=9.0, board_height=4.0))
+    assert small["right_rim"] == (74 - 5.25, 25, 10)
+    assert small["left_board_far_bottom"] == (4, 22, 9)
+    assert small["left_board_far_top"] == (4, 22, 13)
