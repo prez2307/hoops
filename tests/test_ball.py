@@ -169,6 +169,12 @@ def test_flight_with_one_loose_end_has_no_height(shot: Shot) -> None:
     assert all(p.z is None and p.err_ft > 3 and not p.seen for p in pts)
 
 
+def test_a_flight_that_misses_its_own_end_has_no_height(shot: Shot) -> None:
+    x, y, z = shot.rim.xyz
+    elsewhere = Contact("hands", (x + 6.0, y + 6.0, z), 2.0)
+    assert all(p.z is None for p in fly(shot.pixels, shot.hands, elsewhere, shot.views))
+
+
 def test_slow_motion_uses_the_playback_rate() -> None:
     slow = Shot(rate=0.5)
     pts = fly(slow.pixels, slow.hands, slow.rim, slow.views, rate=0.5)
@@ -388,6 +394,56 @@ def test_a_wide_airball_is_a_shot_and_not_a_steal(seed: int) -> None:
     found = play.events(play.run())
     assert found[0][:2] == ("shot", 1) and found[0][2] != "make"
     assert "steal" not in [kind for kind, *_ in found]
+
+
+def test_an_airball_clear_of_the_rim_is_a_sure_miss() -> None:
+    arc = thrown(HANDS, (7.5, 29.0, 10.0), 1.0, 2.1)
+    down = next(t for t in np.arange(2.1, 4, 0.005) if arc(t)[2] <= 5.0)
+    x, y, _ = arc(down)
+    truth = pieces((1.0, made().truth), (down, arc), (9.0, still(x, y, 4.5)))
+    spots = SPOTS | {1: SHOOTER, 3: (x + 0.8, y + 0.5)}
+
+    def holder(t: float) -> int | None:
+        return 1 if t < 1 else 3 if t > down else None
+
+    for seed in range(4):
+        play = Play(5.0, truth, spots, holder, (0.1, 1.6, 3.1, 4.6), 0.25, seed=seed)
+        assert play.events(play.run())[0] == ("shot", 1, "miss", True)
+
+
+def quick_make(
+    spot: tuple[float, float], hand: Point, rim: float, end: Point, missed: float, seed: int
+) -> Play:
+    """In at `rim`, and in the hands of 3 under the net before it can fall to the floor."""
+    truth = pieces(
+        (1.0, still(*hand)),
+        (rim, thrown(hand, LEFT, 1.0, rim)),
+        (rim + 0.45, thrown(LEFT, end, rim, rim + 0.45)),
+        (9.0, still(*end)),
+    )
+    spots = SPOTS | {1: spot, 3: (end[0] + 0.7, end[1] + 0.5)}
+
+    def holder(t: float) -> int | None:
+        return 1 if t < 1 else 3 if t > rim + 0.45 else None
+
+    return Play(5.0, truth, spots, holder, (0.1, 1.6, 3.1, 4.6), missed, seed=seed)
+
+
+def test_a_make_somebody_has_at_once_is_not_a_miss() -> None:
+    """He reaches the ball 0.2 s after the rim, so it looks like one flight into his hands."""
+    play = quick_make(
+        (13.19, 37.125), (12.752, 36.456, 7.944), 1.87004, (6.0207, 26.1219, 4.0), 0.2, seed=94
+    )
+    nothing_sure_but_a_shot(play)
+    assert play.events(play.run())[0][2] is None
+
+
+def test_a_make_read_off_an_inferred_rim_touch_has_no_result() -> None:
+    play = quick_make(
+        (26.7823, 38.2643), (26.1012, 37.8447, 7.1888), 2.06419, (6.5245, 24.3788, 4.0), 0.45, 15
+    )
+    nothing_sure_but_a_shot(play)
+    assert play.events(play.run())[0][2] is None
 
 
 def test_astra_naming_a_holder_while_the_shot_flies_does_not_end_it() -> None:
