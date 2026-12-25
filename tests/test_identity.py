@@ -378,8 +378,8 @@ def test_a_player_astra_stops_marking_is_kept() -> None:
 
 def test_track_works_with_no_anchors() -> None:
     views = camera(3)
-    boxes, ankles = film([lambda t: (15, 25, 0), lambda t: (30, 25, 0)], views)
-    tracks = follow_people(boxes, ankles, views)
+    boxes = film([lambda t: (15, 25, 0), lambda t: (30, 25, 0)], views)
+    tracks = follow_people(boxes, views)
     for looks in ([], [Anchor(1.5, [], None)]):
         out, names, _ = pulled(tracks, looks, views)
         assert out == tracks and len(out) == 2 and names == {}

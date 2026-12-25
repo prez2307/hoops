@@ -8,7 +8,6 @@ import numpy as np
 from film.domain.events import find_events
 from film.domain.types import Box, Position, Track
 from film.vision.camera import Lens, View, to_pixel
-from film.vision.detect import Ankles
 from film.vision.track import (
     GRAVITY,
     TOP_SPEED,
@@ -42,27 +41,17 @@ def camera(end: float, pan: float = 0.0, lost: tuple[float, float] = (9e9, 9e9))
     return out
 
 
-def body(view: View, at: tuple[float, float, float]) -> tuple[Box, Ankles]:
-    """A 6.3 ft person, 2 ft wide, with ankles 0.3 ft above the soles."""
+def body(view: View, at: tuple[float, float, float]) -> Box:
+    """A 6.3 ft person, 2 ft wide."""
     x, y, up = at
-    left, right = (to_pixel(view, (x + dx, y, up + 0.3)) for dx in (-0.4, 0.4))
     bottom, top = to_pixel(view, (x, y, up)), to_pixel(view, (x, y, up + 6.3))
     half = (bottom[1] - top[1]) / 6
-    box = Box(bottom[0] - half, top[1], bottom[0] + half, bottom[1], 0.9, "player")
-    return box, (left, right, 0.9)
+    return Box(bottom[0] - half, top[1], bottom[0] + half, bottom[1], 0.9, "player")
 
 
-def film(
-    people: list[Place], views: list[View], ankles_too: bool = True
-) -> tuple[dict[float, list[Box]], dict[float, list[Ankles]]]:
-    """What the detector gives: boxes 15 times a second and ankles 5 times."""
-    boxes, ankles = {}, {}
-    for i, view in enumerate(views[::4]):
-        found = [body(view, person(view.t)) for person in people]
-        boxes[view.t] = [box for box, _ in found]
-        if ankles_too and i % 3 == 0:
-            ankles[view.t] = [feet for _, feet in found]
-    return boxes, ankles
+def film(people: list[Place], views: list[View]) -> dict[float, list[Box]]:
+    """What the detector gives, 15 times a second."""
+    return {view.t: [body(view, person(view.t)) for person in people] for view in views[::4]}
 
 
 def off(points: list[Position], person: Place) -> float:
@@ -82,7 +71,7 @@ def test_players_who_cross_on_screen_but_not_on_court_keep_their_ids() -> None:
         return 46 - 4 * t, 22, 0
 
     views = camera(2, pan=5)
-    tracks = follow_people(*film([near, far], views), views)
+    tracks = follow_people(film([near, far], views), views)
     assert len(tracks) == 2
     assert sorted(len(points) for points in tracks.values()) == [31, 31]
     for points in tracks.values():
@@ -91,7 +80,7 @@ def test_players_who_cross_on_screen_but_not_on_court_keep_their_ids() -> None:
 
 def test_the_court_decides_when_boxes_mislead() -> None:
     def find(t: float, top: float, y: float) -> _Find:
-        return _Find(t, np.array([100, top, 160, top + 180]), 0.9, (130, 0), True, (30, y), 0.5)
+        return _Find(t, np.array([100, top, 160, top + 180]), 0.9, (130, 0), (30, y), 0.5)
 
     paths = [_Path([find(0, top, y)], np.zeros(2), np.zeros(2)) for top, y in ((0, 22), (20, 28))]
     # The boxes changed places from one frame to the next; the feet did not.
@@ -109,8 +98,8 @@ def test_jump_does_not_throw_a_player_backwards() -> None:
         return 20, 25, up
 
     views = camera(3, pan=4)
-    boxes, ankles = film([jumper], views)
-    tracks = follow_people(boxes, ankles, views)
+    boxes = film([jumper], views)
+    tracks = follow_people(boxes, views)
     (track,) = tracks.values()
     assert max(moved_ft(track)) < 1.5 and any(not p.on_floor for p in track)
     assert off(track, jumper) < 1
@@ -123,7 +112,7 @@ def test_a_clean_jump_shot_stays_sure() -> None:
         return 14, 25, max(0.0, GRAVITY / 2 * s * (0.6 - s))
 
     views = camera(3)
-    (track,) = follow_people(*film([shooter], views), views).values()
+    (track,) = follow_people(film([shooter], views), views).values()
     air = [p for p in track if not p.on_floor]
     assert air and off(track, shooter) < 1
     # Straightening adds to the error, without counting how wrong the floor point was.
@@ -141,7 +130,7 @@ def test_running_away_from_the_camera_is_not_a_jump() -> None:
         return 20 + 2 * t, 45 - 18 * t, 0
 
     views = camera(2)
-    (track,) = follow_people(*film([runner], views), views).values()
+    (track,) = follow_people(film([runner], views), views).values()
     assert all(p.on_floor for p in track) and off(track, runner) < 1
 
 
@@ -150,18 +139,8 @@ def test_a_quick_step_back_and_forth_is_not_a_jump() -> None:
         return 20, 30 - (4 * math.sin(math.pi * (t - 1)) if 1 <= t < 2 else 0), 0
 
     views = camera(3)
-    (track,) = follow_people(*film([stepper], views), views).values()
+    (track,) = follow_people(film([stepper], views), views).values()
     assert all(p.on_floor for p in track) and off(track, stepper) < 1
-
-
-def test_missing_ankles_add_a_foot_of_error() -> None:
-    views = camera(1)
-    person: list[Place] = [lambda t: (20, 25, 0)]
-    (track,) = follow_people(*film(person, views, ankles_too=False), views).values()
-    (sharper,) = follow_people(*film(person, views), views).values()
-    assert (
-        track[0].err_ft == sharper[1].err_ft and abs(track[0].err_ft - sharper[0].err_ft - 1) < 0.1
-    )
 
 
 def test_a_lost_camera_gives_guesses_and_no_nan() -> None:
@@ -170,7 +149,7 @@ def test_a_lost_camera_gives_guesses_and_no_nan() -> None:
 
     seen = film([walker], camera(3))
     views = [v if v.ok else replace(v, f=math.nan, rot=np.eye(3)) for v in camera(3, lost=(1, 2))]
-    (track,) = follow_people(*seen, views).values()
+    (track,) = follow_people(seen, views).values()
     assert len(track) == 46
     for p in track:
         assert math.isfinite(p.x + p.y + p.err_ft) and p.img
@@ -180,15 +159,15 @@ def test_a_lost_camera_gives_guesses_and_no_nan() -> None:
     assert off(track, walker) < 1
     # A camera that never found the court gives no court positions at all.
     lost = camera(1, lost=(0, 9))
-    assert follow_people(*film([walker], lost), lost) == {}
+    assert follow_people(film([walker], lost), lost) == {}
 
 
 def test_one_person_found_as_player_and_referee_is_one_track() -> None:
     views = camera(1)
-    boxes, ankles = film([lambda t: (20, 25, 0)], views)
+    boxes = film([lambda t: (20, 25, 0)], views)
     boxes = {t: [*bs, replace(bs[0], conf=0.6, kind="referee")] for t, bs in boxes.items()}
     boxes[0.0].append(Box(5, 5, 20, 20, 0.9, "ball"))
-    assert len(follow_people(boxes, ankles, views)) == 1
+    assert len(follow_people(boxes, views)) == 1
 
 
 def test_fill_guesses_short_gaps_only_and_knows_the_picture() -> None:

@@ -31,7 +31,7 @@ from film.pipeline.runner import CHUNK_S, Context, Step
 from film.pipeline.whole import RIMS, Logged, Plays, Span, Tracked, game, replay, roster
 from film.vision.ball import ball_track
 from film.vision.camera import View, solve_marks
-from film.vision.detect import MODELS, Detector, Seen, detect_chunk
+from film.vision.detect import BALL, PEOPLE, Detector, Seen, detect_chunk
 from film.vision.follow import find_again, find_marks, follow, judge
 from film.vision.identity import identify
 from film.vision.looks import anchor_times
@@ -169,7 +169,7 @@ def _live(ctx: Context) -> list[Span]:
 @cache
 def detector() -> Detector:
     """One for the program: only the detection lane uses it."""
-    return Detector(MODELS / "people.onnx", MODELS / "details.onnx", MODELS / "pose.onnx")
+    return Detector(PEOPLE, BALL)
 
 
 def _detect(ctx: Context) -> bytes:
@@ -187,7 +187,7 @@ def _camera(ctx: Context) -> bytes:
 
 
 def _nearest_people(seen: list[Seen]) -> Callable[[float], list[Box]]:
-    found = [(s.t, s.people) for s in seen if s.people is not None]
+    found = [(s.t, s.people) for s in seen]
     times = np.array([t for t, _ in found])
 
     def people(t: float) -> list[Box]:
@@ -297,7 +297,7 @@ def _piles(seen: list[Seen]) -> list[Span]:
     one mostly behind the other. The longest first, up to MOST_PILED_S."""
     spans: list[Span] = []
     for s in seen:
-        boxes = [(b.x1, b.y1, b.x2, b.y2) for b in s.people or [] if b.kind == "player"]
+        boxes = [(b.x1, b.y1, b.x2, b.y2) for b in s.people if b.kind == "player"]
         if len(boxes) < 3:
             continue
         a = np.array(boxes)
@@ -345,14 +345,10 @@ def _track(ctx: Context) -> bytes:
     seen: list[Seen] = pickle.loads(ctx.read("detect"))
     views: list[View] = pickle.loads(ctx.read("camera"))
     groups: list[list[Anchor]] = pickle.loads(ctx.read("anchors"))
-    tracks = follow_people(
-        {s.t: s.people for s in seen if s.people is not None},
-        {s.t: s.ankles for s in seen if s.ankles is not None},
-        views,
-    )
+    tracks = follow_people({s.t: s.people for s in seen}, views)
     # Sides and numbers are read again over the whole game.
     people, _, _, looks, who = identify(tracks, groups, views, None)
-    ball = ball_track({s.t: s.ball for s in seen if s.ball is not None}, looks, people, RIMS, views)
+    ball = ball_track({s.t: s.ball for s in seen}, looks, people, RIMS, views)
     return pickle.dumps(Tracked(people, who, looks, ball))
 
 
@@ -363,8 +359,8 @@ STEPS: list[Step] = [
     Step("prepare", 1, (), False, _prepare, lane="copy"),
     Step("plays", 1, (), False, _plays, lane="astra", also=lambda _: prompts.PLAYS),
     Step("court", 1, ("plays",), False, _court, lane="astra", also=lambda _: prompts.court(0, 0)),
-    Step("detect", 1, ("plays",), True, _detect, lane="detect", also=_live, partly=("plays",)),
-    Step("camera", 1, ("plays", "court", "detect"), True, _camera, also=_live, partly=("plays",)),
+    Step("detect", 2, ("plays",), True, _detect, lane="detect", also=_live, partly=("plays",)),
+    Step("camera", 2, ("plays", "court", "detect"), True, _camera, also=_live, partly=("plays",)),
     Step(
         "anchors",
         1,
@@ -387,7 +383,7 @@ STEPS: list[Step] = [
         also=lambda ctx: [_live(ctx), prompts.log(0)],
         partly=("plays",),
     ),
-    Step("track", 1, ("detect", "camera", "anchors"), True, _track),
+    Step("track", 2, ("detect", "camera", "anchors"), True, _track),
     Step("game", 1, ("plays", "track", "log"), False, game, also=roster),
     Step("checks", 1, ("game", "camera"), False, checks, lane="astra", also=check_words),
     Step("replay", 1, ("plays", "game", "checks"), False, replay),

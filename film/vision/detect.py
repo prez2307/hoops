@@ -1,4 +1,8 @@
-"""Players, ball, jersey numbers, rims and ankles, through ONNX Runtime.
+"""Players and ball, through ONNX Runtime.
+
+One look at the whole frame finds the people and often the ball; a second, enlarged look goes
+where the ball was last seen. Both models are RF-DETR Nano trained on basketball: the 384 px one is
+three times as fast, the 576 px one is better at the ball.
 
 tools/export_onnx.py writes the three models and records each one's class order in the file
 (metadata key `film.classes`); the input size is the graph's own static shape. Preprocessing and
@@ -8,11 +12,12 @@ cx, cy, w, h as fractions of the picture; scores are a sigmoid per class.
 
 A Detector must be used from one thread at a time: DirectML cannot run a session concurrently.
 
-`python -m film.vision.detect <image>` prints what each model finds and how long it takes.
+`python -m film.vision.detect <image>` prints what each look finds and how long it takes.
 """
 
 import argparse
 import json
+import math
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -28,11 +33,13 @@ from film.domain.types import Box
 from film.vision.video import Image, frames
 
 MODELS = Path(__file__).parents[2] / "models"
+PEOPLE, BALL = MODELS / "details.onnx", MODELS / "people.onnx"  # 384 px and 576 px
 MEAN = (0.485, 0.456, 0.406)  # ImageNet, RGB
 STD = np.array((0.229, 0.224, 0.225), np.float32).reshape(1, 3, 1, 1)
 
 # The lowest score kept for each kind. Ball candidates stay low because the path step chooses.
-FLOORS = {"player": 0.3, "referee": 0.3, "ball": 0.15, "number": 0.3, "rim": 0.4}
+FLOORS = {"player": 0.3, "referee": 0.3, "ball": 0.15}
+# Only tools/export_onnx.py still knows the pose model, which the app no longer runs.
 POSE_FLOOR = 0.3
 LEFT_ANKLE, RIGHT_ANKLE = 15, 16  # COCO's 17 keypoints
 
@@ -40,26 +47,19 @@ BALL_CROP = 320  # source pixels, so the model sees the ball at about twice the 
 TILE = 0.55  # share of each side one of the four search crops covers, so that they overlap
 FOLLOW_CONF = 0.3  # a weaker find does not say where to look next
 
-# How often each model runs at most, per second of video.
-RATES = {"ball": 30, "people": 15, "details": 2, "ankles": 5}
-# Seconds a frame may come before its model's next run and still be used, since timestamps are
-# rounded and phones are uneven. Under half a 60 fps frame, so the frame before is not taken.
-EARLY = 0.008
+LOOKS = 15  # a second
+SEARCH_S = 0.5  # how often the whole frame is searched enlarged, in four crops
 
 Point = tuple[float, float]
-Ankles = tuple[Point, Point, float]  # left, right, how sure the model is of the less sure one
 
 
 @dataclass(frozen=True)
 class Seen:
-    """What was found in one frame. None: that model did not run on it, which for the ball
-    means "not searched"; [] means searched and nothing found."""
+    """What was found in one frame."""
 
     t: float
-    ball: list[Box] | None
-    people: list[Box] | None
-    details: list[Box] | None
-    ankles: list[Ankles] | None
+    ball: list[Box]
+    people: list[Box]
 
 
 def providers() -> list[str]:
@@ -89,6 +89,16 @@ def _covers(box: Box, point: Point) -> bool:
     return box.x1 <= point[0] <= box.x2 and box.y1 <= point[1] <= box.y2
 
 
+def _once(found: list[Box]) -> list[Box]:
+    """Each ball once, best first. Crops overlap, and a ball cut by a crop's edge comes out
+    smaller: one box covers the other's centre."""
+    kept: list[Box] = []
+    for box in sorted(found, key=lambda box: -box.conf):
+        if not any(_covers(k, _centre(box)) or _covers(box, _centre(k)) for k in kept):
+            kept.append(box)
+    return kept
+
+
 class _Model:
     def __init__(self, session: Any) -> None:
         self.session = session
@@ -104,17 +114,16 @@ class _Model:
 
 
 class Detector:
-    def __init__(self, people: Path, details: Path, pose: Path) -> None:
-        self._load(_session(people), _session(details), _session(pose))
-
-    def _load(self, people: Any, details: Any, pose: Any) -> None:
-        self._people, self._details, self._pose = _Model(people), _Model(details), _Model(pose)
+    def __init__(self, people: Path, ball: Path) -> None:
+        same = people == ball
+        self._people = _Model(_session(people))
+        self._ball = self._people if same else _Model(_session(ball))
 
     @classmethod
-    def from_sessions(cls, people: Any, details: Any = None, pose: Any = None) -> Self:
+    def from_sessions(cls, people: Any, ball: Any = None) -> Self:
         """Ready-made sessions (tests pass fakes). One that is left out is the `people` one."""
         detector = cls.__new__(cls)
-        detector._load(people, details or people, pose or people)
+        detector._people, detector._ball = _Model(people), _Model(ball or people)
         return detector
 
     def _boxes(self, model: _Model, image: Image, left: int = 0, top: int = 0) -> list[Box]:
@@ -142,19 +151,15 @@ class Detector:
         return sorted(found, key=lambda box: -box.conf)
 
     def people(self, frame: Image) -> list[Box]:
-        found = self._boxes(self._people, frame)
-        return [b for b in found if b.kind in ("player", "referee", "ball")]
-
-    def details(self, frame: Image) -> list[Box]:
-        found = self._boxes(self._details, frame)
-        return [b for b in found if b.kind in ("number", "rim")]
+        """Players, referees and ball, from one look at the whole frame."""
+        return self._boxes(self._people, frame)
 
     def ball(self, frame: Image, near: Point | None, everywhere: bool = False) -> list[Box]:
-        """Ball candidates, best first: from an enlarged crop around `near`, from four crops
-        covering the frame when there is no `near`, or from all five with `everywhere`."""
+        """Ball candidates, best first: from an enlarged crop around `near`, if there is one, and
+        with `everywhere` from four crops covering the frame."""
         height, width = frame.shape[:2]
         crops = []
-        if near is None or everywhere:
+        if everywhere:
             w, h = round(width * TILE), round(height * TILE)
             crops = [(x, y, w, h) for y in (0, height - h) for x in (0, width - w)]
         if near is not None:
@@ -165,62 +170,27 @@ class Detector:
         found = [
             box
             for x, y, w, h in crops
-            for box in self._boxes(self._people, frame[y : y + h, x : x + w], x, y)
+            for box in self._boxes(self._ball, frame[y : y + h, x : x + w], x, y)
             if box.kind == "ball"
         ]
-        # Crops overlap, and a ball cut by a crop's edge comes out smaller: one ball covers
-        # the other's centre.
-        kept: list[Box] = []
-        for box in sorted(found, key=lambda box: -box.conf):
-            if not any(_covers(k, _centre(box)) or _covers(box, _centre(k)) for k in kept):
-                kept.append(box)
-        return kept
-
-    def ankles(self, frame: Image) -> list[Ankles]:
-        _, logits, keypoints = self._pose.run(frame, ["dets", "labels", "keypoints"])
-        height, width = frame.shape[:2]
-        column = next(c for c, name in self._pose.classes.items() if name == "person")
-        # Keypoints are padded to 17 slots for every class column, background included.
-        first = column * 17
-        found = []
-        for query in np.flatnonzero(_sigmoid(logits[:, column]) >= POSE_FLOOR):
-            feet = keypoints[query, [first + LEFT_ANKLE, first + RIGHT_ANKLE]]
-            left, right = ((float(x) * width, float(y) * height) for x, y in feet[:, :2])
-            found.append((left, right, float(_sigmoid(feet[:, 2]).min())))
-        return found
+        return _once(found)
 
 
 def detect_chunk(detector: Detector, path: Path, start_s: float, end_s: float) -> Iterator[Seen]:
-    """The frames of start_s <= time < end_s that any model ran on, decoded once, each model at
-    its own rate."""
-    next_run = dict.fromkeys(RATES, start_s)
+    """What is found in the frames of start_s <= time < end_s, LOOKS times a second at most."""
     near: Point | None = None
-    refresh = False
-    for t, frame in frames(path, start_s, end_s):
-        due = set()
-        for name, rate in RATES.items():
-            if t >= next_run[name] - EARLY:
-                due.add(name)
-                # One step per run keeps the average at the rate. Never behind this frame, so
-                # a gap in the video is not followed by a burst of runs.
-                next_run[name] = max(next_run[name] + 1 / rate, t)
-        if not due:
-            continue
-        # Search everywhere now and then, so a false ball cannot hold the crop. The ball may
-        # not be due on that very frame, so the request waits for the next search.
-        refresh = refresh or "details" in due
-        ball = None
-        if "ball" in due:
-            ball = detector.ball(frame, near, everywhere=refresh)
-            near = _centre(ball[0]) if ball and ball[0].conf >= FOLLOW_CONF else None
-            refresh = False
-        yield Seen(
-            t,
-            ball,
-            detector.people(frame) if "people" in due else None,
-            detector.details(frame) if "details" in due else None,
-            detector.ankles(frame) if "ankles" in due else None,
-        )
+    searched = -math.inf
+    for t, frame in frames(path, start_s, end_s, LOOKS):
+        people = detector.people(frame)
+        seen = [box for box in people if box.kind == "ball"]
+        # The place found before comes first: what the whole frame shows may be a false ball.
+        near = near or (_centre(seen[0]) if seen and seen[0].conf >= FOLLOW_CONF else None)
+        # Search everywhere now and then, so a false ball cannot hold the crop.
+        everywhere = t - searched >= SEARCH_S - 1e-6
+        searched = t if everywhere else searched
+        ball = _once(seen + detector.ball(frame, near, everywhere))
+        near = _centre(ball[0]) if ball and ball[0].conf >= FOLLOW_CONF else None
+        yield Seen(t, ball, people)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -230,22 +200,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     if frame is None:
         raise SystemExit("Could not read the image")
     image = np.asarray(frame, np.uint8)
-    detector = Detector(MODELS / "people.onnx", MODELS / "details.onnx", MODELS / "pose.onnx")
+    detector = Detector(PEOPLE, BALL)
     print(f"providers: {', '.join(providers())}")
 
-    def report(name: str, run: Callable[[], Sequence[Box | Ankles]]) -> None:
+    def report(name: str, run: Callable[[], Sequence[Box]]) -> None:
         run()  # the first run compiles the graph, so it is not timed
         began = time.perf_counter()
         found = run()
         ms = 1000 * (time.perf_counter() - began)
-        kinds = [b.kind for b in found if isinstance(b, Box)]
+        kinds = [b.kind for b in found]
         counts = ", ".join(f"{kinds.count(k)} {k}" for k in dict.fromkeys(kinds))
         print(f"{name}: {counts or len(found)} ({ms:.0f} ms)")
 
     report("people", lambda: detector.people(image))
-    report("details", lambda: detector.details(image))
-    report("ball", lambda: detector.ball(image, None))
-    report("ankles", lambda: detector.ankles(image))
+    report("ball", lambda: detector.ball(image, None, everywhere=True))
 
 
 if __name__ == "__main__":

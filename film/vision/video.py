@@ -8,9 +8,10 @@ Chunked reading and the H.264 writer are ported from CourtIntel pipeline/video.p
 """
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -150,11 +151,24 @@ def frames(
     path: Path, start_s: float, end_s: float, fps: float | None = None
 ) -> Iterator[tuple[float, Image]]:
     """(time, BGR picture) for start_s <= time < end_s. With fps, only those nearest each tick."""
+    for time, picture in peeks(path, start_s, end_s, fps):
+        yield time, picture()
+
+
+def peeks(
+    path: Path, start_s: float, end_s: float, fps: float | None = None
+) -> Iterator[tuple[float, Callable[[], Image]]]:
+    """`frames`, with each picture made only when asked for: most of a 60 fps video is not looked
+    at, and making the picture takes about as long as decoding it."""
     source = _decode(path, start_s, end_s)
     if fps is not None:
         source = _nearest(source, start_s, end_s, fps)
     for time, frame in source:
-        yield time, _turn(frame.to_ndarray(format="bgr24"), frame.rotation)
+        yield time, partial(_picture, frame)
+
+
+def _picture(frame: av.VideoFrame) -> Image:
+    return _turn(frame.to_ndarray(format="bgr24"), frame.rotation)
 
 
 def stills(

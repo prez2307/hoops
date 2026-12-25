@@ -37,7 +37,7 @@ from film.vision.camera import (
     unit,
 )
 from film.vision.paint import arc_agrees, line_check, to_crossings
-from film.vision.video import Image, frames
+from film.vision.video import Image, frames, peeks
 
 Read = Callable[[Image], dict[str, tuple[float, float, bool]]]
 People = Callable[[float], list[Box]]
@@ -51,6 +51,8 @@ MIN_AGREE = 40
 AGREE_PX = 4.0
 CHECK_S = 0.5  # how often painted lines are compared
 MATCH_S = 0.06  # matching every other frame of 30 a second is enough; the rest are smoothed in
+KEY_S = 0.5  # how often a frame is matched to the marked ones; between, its points are followed
+CORNERS = 400
 GAP_S = 1.0
 UNCHECKED_FT = 4.0  # least error claimed when no paint could be compared, or nothing else vouches
 LOST_S = 5.0
@@ -76,13 +78,19 @@ def _small(image: Image) -> Image:
     return np.asarray(gray, np.uint8)
 
 
-def _features(small: Image, width: int, people: list[Box]) -> _Features:
-    """SIFT points outside the people, in pixels of the picture `width` wide."""
-    shrink = small.shape[1] / width
+def _background(small: Image, shrink: float, people: list[Box]) -> Image:
+    """255 where nobody is."""
     mask = np.full(small.shape, 255, np.uint8)
     for box in people:
         x1, y1, x2, y2 = (round(side * shrink) for side in (box.x1, box.y1, box.x2, box.y2))
         mask[max(y1, 0) : max(y2, 0), max(x1, 0) : max(x2, 0)] = 0
+    return mask
+
+
+def _features(small: Image, width: int, people: list[Box]) -> _Features:
+    """SIFT points outside the people, in pixels of the picture `width` wide."""
+    shrink = small.shape[1] / width
+    mask = _background(small, shrink, people)
     points, looks = cv2.SIFT.create(FEATURES).detectAndCompute(small, mask)
     if looks is None:
         return _Features(np.zeros((0, 2)), np.zeros((0, 128), np.float32))
@@ -332,16 +340,23 @@ def _carried(view: View, rot: Floats) -> Floats | None:
 
 def _match(anchor: _Anchor, features: _Features, t: float) -> tuple[View, int] | None:
     """The view that turns the anchor's background into this one, and how many points agree."""
-    lens = anchor.view.lens
     # _pairs keeps pixel pairs; the directions go along as the index of the anchor's point.
     index = _Features(np.arange(len(anchor.ways))[:, None].astype(float), anchor.features.looks)
     which, px = _pairs(index, features)
     if len(px) < MIN_AGREE:
         return None
     rows = which[:, 0].astype(int)
-    ways = anchor.ways[rows]
-    _, agree = _warp(anchor.features.px[rows], px, lens.size)
-    f, rot = anchor.view.f, anchor.view.rot
+    return _turned_view(anchor.view, anchor.features.px[rows], anchor.ways[rows], px, t)
+
+
+def _turned_view(
+    base: View, was: Floats, ways: Floats, px: Floats, t: float
+) -> tuple[View, int] | None:
+    """The base view turned and zoomed so that court directions seen at `was` are seen at `px`,
+    and how many of the points agree."""
+    lens = base.lens
+    _, agree = _warp(was, px, lens.size)
+    f, rot = base.f, base.rot
     for _ in range(2):
         if agree.sum() < MIN_AGREE:
             return None
@@ -355,7 +370,44 @@ def _match(anchor: _Anchor, features: _Features, t: float) -> tuple[View, int] |
     # A scoreboard drawn on the picture never moves, and matches even when nothing else does.
     if math.sqrt(np.linalg.eigvalsh(np.cov(px[agree].T))[0]) < 0.03 * lens.size[0]:
         return None
-    return View(t, lens, f, rot, True, anchor.view.err_ft, spread=_carried(anchor.view, rot)), count
+    return View(t, lens, f, rot, True, base.err_ft, spread=_carried(base, rot)), count
+
+
+@dataclass
+class _Key:
+    """A frame matched to the marked ones, and points of its background to follow from it."""
+
+    view: View
+    small: Image
+    corners: npt.NDArray[np.float32]  # in the small picture
+    px: Floats
+    ways: Floats
+
+
+def _key(view: View, small: Image, people: list[Box]) -> _Key | None:
+    shrink = small.shape[1] / view.lens.size[0]
+    mask = _background(small, shrink, people)
+    corners = cv2.goodFeaturesToTrack(small, CORNERS, 0.01, 10, mask=mask)
+    if corners is None:
+        return None
+    px = corners[:, 0].astype(float) / shrink
+    ways = unit(pixel_rays(view.lens, view.f, px) @ view.rot)
+    good = np.isfinite(ways).all(1)
+    return _Key(view, small, np.asarray(corners[good], np.float32), px[good], ways[good])
+
+
+def _glide(key: _Key, small: Image, t: float) -> View | None:
+    """The view a moment after the key frame, from where its points went. Ten times cheaper than
+    a match, and errors do not add up, since each frame is compared with the key frame."""
+    if len(key.corners) < MIN_AGREE:
+        return None
+    new, there, _ = cv2.calcOpticalFlowPyrLK(key.small, small, key.corners, None, maxLevel=4)
+    back, here, _ = cv2.calcOpticalFlowPyrLK(small, key.small, new, None, maxLevel=4)
+    returned = np.linalg.norm(back - key.corners, axis=2).ravel() < 1
+    good = returned & (there.ravel() > 0) & (here.ravel() > 0)
+    px = new[good, 0].astype(float) * key.view.lens.size[0] / small.shape[1]
+    got = _turned_view(key.view, key.px[good], key.ways[good], px, t)
+    return got[0] if got else None
 
 
 AIM_NOISE = 3e-4  # radians, how steady one frame's match is
@@ -448,20 +500,29 @@ def follow(
     found: list[View | None] = []
     checks: list[tuple[float, float]] = []  # time, feet the painted lines are off
     last: View | None = None
+    key: _Key | None = None
     tried = searched = checked = -math.inf
     court = next((view.lens.court for view in marked.values()), Court())
     lens = Lens(np.full(3, math.nan), 0.0, (0, 0), court)
-    for t, image in frames(video, start_s, end_s):
+    for t, picture in peeks(video, start_s, end_s):
         times.append(t)
         found.append(None)
         if not anchors:
-            lens.size = (image.shape[1], image.shape[0])
+            if len(times) == 1:
+                height, width = picture().shape[:2]
+                lens.size = (width, height)
             continue
         if t - tried < MATCH_S:
             continue
         tried = t
+        image = picture()
         small = _small(image)
-        features = _features(small, image.shape[1], people(t))
+        if key and t - key.view.t < KEY_S and (glided := _glide(key, small, t)):
+            last = found[-1] = glided
+            continue
+        boxes = people(t)
+        features = _features(small, image.shape[1], boxes)
+        key = None
         near = anchors
         if last:
             before = last
@@ -480,6 +541,7 @@ def follow(
             continue
         view, agree = got
         last = found[-1] = view
+        key = _key(view, small, boxes)
         if t - checked >= CHECK_S:
             checked = t
             paint = line_check(view, small) if usual >= MIN_PAINT else None

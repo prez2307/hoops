@@ -21,7 +21,6 @@ from scipy.optimize import linear_sum_assignment
 
 from film.domain.types import Box, Position
 from film.vision.camera import View, floor_error, to_floor, to_pixel
-from film.vision.detect import Ankles
 
 Floats = npt.NDArray[np.float64]
 Point = tuple[float, float]
@@ -35,10 +34,8 @@ FAR_FT = 6.0  # this far apart on the court costs the full half
 MAX_COST = 0.75
 LOST_S = 1.0
 
-ANKLE_CONF = 0.5  # only ankles above this were shown to be accurate
-ANKLE_FT = 0.3  # an ankle is this far above the floor
 FOOT_PX = 4 / 1920  # how far off a foot is read, as a share of the picture's width
-NO_ANKLE_FT = 1.0
+SOLE_FT = 1.0  # how far from the middle of his feet the bottom of a player's box may be
 
 JUMP_S = 1.1  # the longest from the last step to the landing, a little over a real jump
 LIFT_FT = 0.5  # how high a jump goes at least
@@ -63,7 +60,6 @@ class _Find:
     box: Floats
     conf: float
     foot: Point
-    ankles: bool
     spot: Point | None  # on the court; None when the camera is lost
     err: float
 
@@ -118,22 +114,7 @@ def _grown(boxes: Floats) -> Floats:
     return np.concatenate([boxes[:, :2] - more, boxes[:, 2:] + more], 1)
 
 
-def _feet(boxes: Floats, ankles: Sequence[Ankles]) -> dict[int, Point]:
-    """The lower ankle of each box that has a pair of ankles where its feet should be."""
-    lower = [max(left, right, key=lambda p: p[1]) for left, right, c in ankles if c >= ANKLE_CONF]
-    if not lower or not len(boxes):
-        return {}
-    feet = np.array(lower)[None]
-    wide, tall = (boxes[:, None, 2:] - boxes[:, None, :2]).transpose(2, 0, 1)
-    aside = np.abs(feet[..., 0] - (boxes[:, None, 0] + boxes[:, None, 2]) / 2)
-    above = boxes[:, None, 3] - feet[..., 1]
-    fits = (aside <= 0.65 * wide) & (above <= 0.4 * tall) & (above >= -0.1 * tall)
-    cost = np.where(fits, np.hypot(aside, above) / np.maximum(tall, 1), 10.0)
-    pairs = zip(*linear_sum_assignment(cost), strict=True)
-    return {int(i): lower[j] for i, j in pairs if fits[i, j]}
-
-
-def _finds(t: float, boxes: list[Box], ankles: Sequence[Ankles], view: View | None) -> list[_Find]:
+def _finds(t: float, boxes: list[Box], view: View | None) -> list[_Find]:
     # Astra says who is a referee, so both kinds are followed.
     people = sorted((b for b in boxes if b.kind in ("player", "referee")), key=lambda b: -b.conf)
     corners = np.array([(b.x1, b.y1, b.x2, b.y2) for b in people], float).reshape(-1, 4)
@@ -144,15 +125,12 @@ def _finds(t: float, boxes: list[Box], ankles: Sequence[Ankles], view: View | No
         if not any(same[i, j] and people[j].kind != box.kind for j in range(i))
     ]
     corners = corners[kept]
-    feet = _feet(corners, ankles)
     out = []
     for i, box in enumerate(corners):
-        foot = feet.get(i, (float(box[0] + box[2]) / 2, float(box[3])))
-        spot = floor_spot(view, foot, FOOT_PX, ANKLE_FT if i in feet else 0.0)
-        err = spot[1] + (0.0 if i in feet else NO_ANKLE_FT) if spot else math.inf
-        out.append(
-            _Find(t, box, people[kept[i]].conf, foot, i in feet, spot[0] if spot else None, err)
-        )
+        foot = _bottom(box)
+        spot = floor_spot(view, foot, FOOT_PX)
+        err = spot[1] + SOLE_FT if spot else math.inf
+        out.append(_Find(t, box, people[kept[i]].conf, foot, spot[0] if spot else None, err))
     return out
 
 
@@ -206,21 +184,18 @@ def _extend(path: _Path, find: _Find, shift: Floats) -> None:
 
 
 def follow_people(
-    boxes: Mapping[float, list[Box]],
-    ankles: Mapping[float, list[Ankles]],
-    views: Sequence[View],
+    boxes: Mapping[float, list[Box]], views: Sequence[View]
 ) -> dict[int, list[Position]]:
     """Short anonymous tracks of everybody in the picture, not yet smoothed.
 
-    `boxes` has an entry for every frame the people model ran on and `ankles` for every frame
-    the pose model ran on. A track ends when it is unsure; `identity.pull` joins the pieces.
+    `boxes` has an entry for every frame that was looked at. A track ends when it is unsure; `identity.pull` joins the pieces.
     """
     look = Views(views)
     live: list[_Path] = []
     done: list[_Path] = []
     for t in sorted(boxes):
         view = look.at(t)
-        finds = _finds(t, boxes[t], ankles.get(t, []), view)
+        finds = _finds(t, boxes[t], view)
         done += [path for path in live if t - path.finds[-1].t > LOST_S]
         live = [path for path in live if t - path.finds[-1].t <= LOST_S]
         shifts = {id(p): _camera_shift(p.finds[-1], look.at(p.finds[-1].t), view) for p in live}
@@ -290,13 +265,12 @@ def _positions(track: int, finds: list[_Find], look: Views) -> list[Position]:
     known = [find for find in finds if find.spot]
     points = [Position(f.t, track, *f.spot, f.err, True, True, f.foot) for f in known if f.spot]
     for a, b in _jumps(known, look):
-        # The lowest part of a box also rises when somebody hides the feet, so only ankles
-        # say that he jumped. Either way his place runs straight.
-        up = any(find.ankles for find in known[a + 1 : b])
+        # The lowest part of a box also rises when somebody hides the feet. Either way his place
+        # runs straight, and he is not taken to stand there.
         for i in range(a + 1, b):
             x, y = _along(points[a], points[b], points[i].t)
             err = math.hypot(max(points[a].err_ft, points[b].err_ft), JUMP_FT)
-            points[i] = replace(points[i], x=x, y=y, err_ft=err, on_floor=not up)
+            points[i] = replace(points[i], x=x, y=y, err_ft=err, on_floor=False)
     if not points or len(points) == len(finds):
         return points
     times = [point.t for point in points]

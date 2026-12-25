@@ -156,17 +156,6 @@ class FakeDetector:
         x, y = pixel(ball(when(frame)))
         return [Box(x - 4, y - 4, x + 4, y + 4, 0.8, "ball")]
 
-    def details(self, frame: Image) -> list[Box]:
-        return []
-
-    def ankles(self, frame: Image) -> list[Any]:
-        t = when(frame)
-        out = []
-        for n in SPOTS:
-            x1, _, x2, y2 = body(n, t)
-            out.append((((x1 * 2 + x2) / 3, y2), ((x1 + x2 * 2) / 3, y2), 0.9))
-        return out
-
 
 def cells(sheet: Image, columns: int) -> Iterator[Image]:
     """The pictures of a sheet, without their labels."""

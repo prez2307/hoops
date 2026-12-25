@@ -18,6 +18,7 @@ import pytest
 from film.domain.types import Box
 from film.vision import detect
 from film.vision.detect import Detector, detect_chunk
+from tests.test_video import write
 from tools.fetch_models import fetch
 
 PEOPLE = {0: "ball", 1: "player", 2: "referee"}
@@ -110,12 +111,12 @@ def test_each_kind_has_its_own_floor_and_background_is_ignored(fake: Fake) -> No
     assert [b.kind for b in Detector.from_sessions(fake).people(picture())] == ["ball"]
 
 
-def test_details_come_from_their_own_model_and_size(fake: Fake) -> None:
-    details = Fake({0: "ball", 1: "number", 2: "player", 3: "referee", 4: "rim"}, size=384)
+def test_the_ball_is_looked_for_by_its_own_model(fake: Fake) -> None:
+    ball = Fake({0: "ball", 1: "number", 2: "player", 3: "referee", 4: "rim"}, size=384)
     for kind in ("ball", "number", "player", "rim"):
-        details.returns(0.5, 0.5, 0.1, 0.1, kind, 0.9)
-    found = Detector.from_sessions(fake, details=details).details(picture())
-    assert [b.kind for b in found] == ["number", "rim"]
+        ball.returns(0.5, 0.5, 0.1, 0.1, kind, 0.9)
+    found = Detector.from_sessions(fake, ball).ball(picture(), (900, 500))
+    assert [b.kind for b in found] == ["ball"]
 
 
 @pytest.mark.parametrize("near, ball", [((5, 5), (30, 40)), ((1919, 1079), (1890, 1050))])
@@ -132,7 +133,7 @@ def test_ball_crop_maps_back_and_stays_inside_the_frame(
 
 def test_same_ball_seen_in_two_crops_is_returned_once(fake: Fake) -> None:
     fake.see = white
-    found = Detector.from_sessions(fake).ball(picture((960, 540)), None)
+    found = Detector.from_sessions(fake).ball(picture((960, 540)), None, everywhere=True)
     assert len(fake.blobs) == 4
     assert [centre(b) for b in found] == [pytest.approx((960, 540), abs=2)]
 
@@ -145,7 +146,7 @@ def test_a_refresh_keeps_a_ball_only_the_followed_crop_can_see(fake: Fake) -> No
     fake.see = enlarged_only
     detector = Detector.from_sessions(fake)
     frame = picture((960, 540))
-    assert detector.ball(frame, None) == []
+    assert detector.ball(frame, None, everywhere=True) == []
     found = detector.ball(frame, (950, 530), everywhere=True)
     assert len(fake.blobs) == 4 + 5
     assert [centre(b) for b in found] == [pytest.approx((960, 540), abs=1)]
@@ -161,142 +162,44 @@ def test_the_whole_frame_is_searched_without_a_place_to_start(fake: Fake) -> Non
     fake.see = white
     detector = Detector.from_sessions(fake)
     for ball in [(20, 20), (1900, 20), (20, 1060), (1900, 1060)]:
-        assert [centre(b) for b in detector.ball(picture(ball), None)] == [
+        assert [centre(b) for b in detector.ball(picture(ball), None, True)] == [
             pytest.approx(ball, abs=2)
         ]
 
 
-class Pose(Fake):
-    def __init__(self, column: int) -> None:
-        super().__init__({column: "person"})
-        self.column = column
-
-    def run(self, names: list[str], feeds: dict[str, np.ndarray[Any, Any]]) -> list[Any]:
-        assert names == ["dets", "labels", "keypoints"]
-        logits = np.full((1, 4, 2), -12.0, np.float32)
-        logits[0, 1, self.column] = 3.0
-        keypoints = np.zeros((1, 4, 2 * 17, 8), np.float32)
-        first = self.column * 17
-        keypoints[0, 1, first + 15, :3] = 0.25, 0.9, 2.0  # left ankle
-        keypoints[0, 1, first + 16, :3] = 0.3, 0.8, 0.0  # right ankle
-        return [np.zeros((1, 4, 4), np.float32), logits, keypoints]
-
-
-@pytest.mark.parametrize("column", [0, 1])  # rfdetr has both a person-first and a background-first
-def test_ankles_in_full_frame_pixels(fake: Fake, column: int) -> None:
-    found = Detector.from_sessions(fake, pose=Pose(column)).ankles(picture())
-    left, right, conf = found[0]
-    assert len(found) == 1
-    assert left == pytest.approx((480, 972)) and right == pytest.approx((576, 864))
-    assert conf == pytest.approx(0.5)  # the less sure of the two
-
-
-def test_each_model_runs_at_its_rate_over_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    passes = []
-
-    def frames(path: Path, start_s: float, end_s: float) -> Any:
-        passes.append(path)
-        frame = picture()
-        return ((start_s + i / 30, frame) for i in range(60))
-
-    monkeypatch.setattr(detect, "frames", frames)
-    fake = Fake()
-    fake.returns(0.5, 0.5, 0.01, 0.01, "ball", 0.9)
-    searches: list[tuple[bool, bool]] = []  # followed a ball, searched everywhere
-
-    class Spy(Detector):
-        def ball(
-            self, frame: Any, near: tuple[float, float] | None, everywhere: bool = False
-        ) -> list[Box]:
-            searches.append((near is not None, everywhere))
-            return super().ball(frame, near, everywhere)
-
-    pose = Pose(0)
-    seen = list(detect_chunk(Spy.from_sessions(fake, pose=pose), Path("game.mp4"), 90.0, 92.0))
-
-    assert len(passes) == 1 and len(seen) == 60
-    assert sum(s.people is not None for s in seen) == 30
-    assert sum(s.details is not None for s in seen) == 4
-    assert sum(s.ankles is not None for s in seen) == 10
-    # The crop follows the ball found before, and twice a second the whole frame is searched too.
-    assert [i for i, (followed, _) in enumerate(searches) if not followed] == [0]
-    assert [i for i, (_, everywhere) in enumerate(searches) if everywhere] == [0, 15, 30, 45]
-
-
-def clip(monkeypatch: pytest.MonkeyPatch, times: list[float]) -> list[detect.Seen]:
-    """detect_chunk over frames at `times`, each with a ball."""
-    frame = picture()
-    monkeypatch.setattr(detect, "frames", lambda *_: ((t, frame) for t in times))
-    fake = Fake()
-    fake.returns(0.5, 0.5, 0.01, 0.01, "ball", 0.9)
-    detector = Detector.from_sessions(fake, pose=Pose(0))
-    return list(detect_chunk(detector, Path("game.mp4"), 0.0, 10.0))
-
-
-def test_the_ball_is_searched_30_times_a_second_of_a_60_fps_video(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen = clip(monkeypatch, [i / 60 for i in range(60)])
-    assert sum(s.ball is not None for s in seen) == 30
-    assert sum(s.people is not None for s in seen) == 15
-    assert len(seen) == 30  # the frames no model ran on are left out
-
-
-def test_every_frame_of_a_30_fps_phone_video_is_searched(monkeypatch: pytest.MonkeyPatch) -> None:
-    times = [i / 30 + (0.004 if i % 2 else -0.004) * (i > 0) for i in range(60)]
-    seen = clip(monkeypatch, times)
-    assert [s.t for s in seen if s.ball is not None] == times
-
-
-class Stub:
-    """A detector that finds nothing, for counting runs over a long video."""
-
-    def ball(self, *_: Any, **__: Any) -> list[Box]:
-        return []
-
-    people = details = ankles = ball
-
-
-@pytest.mark.parametrize("per_second", [None, 1000, 600])  # what timestamps are rounded to
-@pytest.mark.parametrize("fps", [24, 25, 30000 / 1001, 30, 60000 / 1001, 60, 120])
-def test_rates_hold_wherever_the_frames_fall(
-    monkeypatch: pytest.MonkeyPatch, fps: float, per_second: int | None
-) -> None:
-    frame = picture()
-    for offset in (0, 0.01, 0.25, 0.5, 0.75, 0.76, 0.77, 0.99):  # of a frame, after the start
-        times = [(i + offset) / fps for i in range(round(60 * fps))]
-        if per_second:
-            times = [round(t * per_second) / per_second for t in times]
-        monkeypatch.setattr(detect, "frames", lambda *_, times=times: ((t, frame) for t in times))
-        seen = list(detect_chunk(Stub(), Path("game.mp4"), 0.0, 61.0))  # type: ignore[arg-type]
-
-        searched = [s.t for s in seen if s.ball is not None]
-        if fps <= 30:
-            assert searched == times, offset
-        else:
-            assert 1795 <= len(searched) <= 1801, offset  # 30 a second, and the first frame
-        for name, rate in (("people", 15), ("details", 2), ("ankles", 5)):
-            runs = sum(getattr(s, name) is not None for s in seen)
-            assert abs(runs - 60 * rate) <= 1, (offset, name)
-
-
-def test_a_frame_without_a_ball_search_says_so_and_keeps_the_place(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    searches: list[tuple[bool, bool]] = []
+def clip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake: Fake, seconds: float
+) -> tuple[list[detect.Seen], list[tuple[Any, bool]]]:
+    """What detect_chunk sees in a real 30 fps file, and each enlarged look: where, everywhere."""
+    video = write(tmp_path / "v.mp4", [i / 30 for i in range(round(30 * seconds))])
+    looks: list[tuple[Any, bool]] = []
     search = Detector.ball
 
     def spy(self: Detector, frame: Any, near: Any, everywhere: bool = False) -> list[Box]:
-        searches.append((near is not None, everywhere))
+        looks.append((near, everywhere))
         return search(self, frame, near, everywhere)
 
     monkeypatch.setattr(Detector, "ball", spy)
-    # After the gap the ball catches up on 0.48 and 0.485, so at 0.495 only the details are due.
-    seen = clip(monkeypatch, [0.0, 0.48, 0.485, 0.495, 0.54])
-    assert [s.ball is None for s in seen] == [False, False, False, True, False]
-    assert seen[3].details is not None
-    # The place found before is kept, and a refresh that fell between searches is not lost.
-    assert searches == [(False, True), (True, False), (True, False), (True, True)]
+    return list(detect_chunk(Detector.from_sessions(fake), video, 0.0, seconds)), looks
+
+
+def test_a_followed_ball_costs_one_more_look_and_a_search_twice_a_second(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake.returns(0.5, 0.5, 0.01, 0.01, "ball", 0.9)
+    seen, looks = clip(monkeypatch, tmp_path, fake, 2.0)
+    assert len(seen) == 30 and all(s.ball for s in seen)
+    assert all(near for near, _ in looks)  # also in the first frame, from the whole-frame look
+    assert [i for i, (_, everywhere) in enumerate(looks) if everywhere] == [0, 8, 16, 24]
+    assert len(fake.blobs) == 30 + 30 + 4 * 4
+
+
+def test_a_lost_ball_is_not_searched_for_in_every_frame(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen, _ = clip(monkeypatch, tmp_path, fake, 2.0)
+    assert len(seen) == 30 and not any(s.ball for s in seen)
+    assert len(fake.blobs) == 30 + 4 * 4
 
 
 def test_providers_prefer_directml_then_coreml(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -708,12 +611,12 @@ def test_main_prints_counts_and_time(
     fake: Fake, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake.returns(0.5, 0.5, 0.1, 0.1, "player", 0.9)
-    detector = Detector.from_sessions(fake, pose=Pose(0))
+    detector = Detector.from_sessions(fake)
     monkeypatch.setattr(detect, "Detector", lambda *paths: detector)
     cv2.imwrite(str(tmp_path / "a.jpg"), picture())
     detect.main([str(tmp_path / "a.jpg")])
     out = capsys.readouterr().out
-    assert "people: 1 player" in out and "ankles: 1" in out and " ms" in out
+    assert "people: 1 player" in out and " ms" in out
 
 
 def test_fetch_records_a_new_file_and_refuses_a_changed_one(tmp_path: Path) -> None:
