@@ -44,6 +44,7 @@ JUMP_S = 1.1  # the longest from the last step to the landing, a little over a r
 LIFT_FT = 0.5  # how high a jump goes at least
 OFF_FT = 0.2  # higher than this is off the floor
 GRAVITY = 32.17
+JUMP_FT = 2.0  # error a straightened point adds; without it, false jumps were up to 1.9 past theirs
 
 GUESS_FT_S = 6.0  # how fast a position gets worse while nobody sees the player
 GUESS_MAX_FT = 50.0  # the width of the court: he may be anywhere
@@ -294,8 +295,7 @@ def _positions(track: int, finds: list[_Find], look: Views) -> list[Position]:
         up = any(find.ankles for find in known[a + 1 : b])
         for i in range(a + 1, b):
             x, y = _along(points[a], points[b], points[i].t)
-            moved = math.dist((x, y), (points[i].x, points[i].y))
-            err = max(points[a].err_ft, points[b].err_ft) + moved
+            err = math.hypot(max(points[a].err_ft, points[b].err_ft), JUMP_FT)
             points[i] = replace(points[i], x=x, y=y, err_ft=err, on_floor=not up)
     if not points or len(points) == len(finds):
         return points

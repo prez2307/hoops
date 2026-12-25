@@ -8,7 +8,8 @@ import pytest
 
 from film.domain.types import Anchor, AnchorPoint, Position
 from film.vision.camera import View, to_pixel
-from film.vision.identity import anchor_times, chain, join, numbers, pull, sides
+from film.vision.identity import identify, join, pull
+from film.vision.looks import anchor_times, chain, numbers, sides
 from film.vision.track import follow_people
 from tests.test_track import camera, film
 
@@ -130,9 +131,18 @@ def test_a_failed_request_starts_new_ids() -> None:
     assert out[0].players[0].id != out[1].players[0].id
 
 
-def test_two_answers_on_who_holds_the_ball_are_no_answer() -> None:
-    both = [mark("A", x=100), mark("B", x=900)]
-    assert chain([[Anchor(0, both, None, "A")], [Anchor(0, both, None, "B")]])[0].holder is None
+def test_a_number_only_the_second_reading_has_is_kept() -> None:
+    first, again = Anchor(0, [mark("A")], None), Anchor(0, [mark("P", number="3")], None)
+    (shared,) = chain([[first], [again]])
+    assert [(p.id, p.number) for p in shared.players] == [("A", "3")]
+
+
+def test_two_ids_never_land_on_one_player_of_a_shared_frame() -> None:
+    first = Anchor(0, [mark("A", "light", "3", x=500)], None)
+    # Another side and number, so not the same id, but on the same spot. Q stands clear of it.
+    again = Anchor(0, [mark("P", "dark", "5", x=510), mark("Q", "dark", x=900)], None)
+    (shared,) = chain([[first], [again]])
+    assert [p.px[0] for p in shared.players] == [500, 900]
 
 
 # --- Tracks onto players
@@ -224,6 +234,19 @@ def test_a_number_read_beats_an_exchanged_id(swaps: tuple[float, ...]) -> None:
     assert set(out) == {"12", "23"}
     assert not far_off(out["12"], left) and not far_off(out["23"], right)
     assert all(len(points) == 151 for points in out.values())
+
+
+def test_after_a_crossing_without_a_look_a_player_is_a_guess() -> None:
+    views = camera(6)
+    # The tracks change person at 3.0 s, and nobody looks after that, or before it.
+    for times, doubted in (((0, 0.7, 1.5), (2.5, 6.1)), ((4.5, 5.2, 5.8), (-1, 3.5))):
+        result = pulled(swapped(views), [exchange(t, views, False) for t in times], views)
+        out = by_number(result)
+        assert set(out) == {"12", "23"}
+        for path in out.values():
+            assert len(path) == 91
+            assert not any(p.seen for p in path if doubted[0] < p.t < doubted[1])
+            assert all(p.seen for p in path if times[0] <= p.t <= times[-1])
 
 
 @pytest.mark.parametrize("after", [(4.5,), (4.5, 5.2, 5.8)])
@@ -379,6 +402,18 @@ def test_the_looks_come_back_with_the_ids_of_the_players() -> None:
     _, _, after = pulled(steady(views), looks, views)
     assert all({p.id: p.number for p in a.players} == {"A": "12", "B": "23"} for a in after)
     assert after[-1].holder == "A"
+
+
+def test_identify_gives_sides_and_numbers_by_track() -> None:
+    views = camera(6)
+    looks = [exchange(t, views, t > 3) for t in (0, 0.7, 1.5, 4.5, 5.2)]
+    alone = {3: track(3, views, lambda t: (70, 45), end=1)}  # nobody marks him
+    roster = {"home": {"12", "23"}}
+    people, side, number, after = identify(steady(views) | alone, looks, views, roster)
+    assert set(people) == set(side) == set(number)
+    assert number == {1: "12", 2: "23", 3: None}
+    assert side == {1: "home", 2: "home", 3: "other"}
+    assert after == pull(steady(views) | alone, looks, views)[2]
 
 
 # --- Sides and numbers
