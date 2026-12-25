@@ -1,8 +1,7 @@
 """Who is who. Astra's looks decide it; the local tracks only connect one look to the next.
 
-The order: `looks.chain` the requests, `identify` puts the tracks onto the players and reads their
-sides and numbers, `join` the players who left the picture and came back, then `track.smooth` each
-finished path.
+The order: `identify` puts the tracks onto the players and reads their sides and numbers, `join`
+the players who left the picture and came back, then `track.smooth` each finished path.
 
 Two things say that somebody is still the same person after he passed close to others: the local
 track, and Astra's id. Either can move to the wrong person there. A number Astra reads counts for
@@ -26,7 +25,7 @@ from scipy.optimize import linear_sum_assignment
 
 from film.domain.types import Anchor, AnchorPoint, Position
 from film.vision.camera import View
-from film.vision.looks import MARK, SAME_PLACE, UNSURE, numbers, sides, votes_for, winner
+from film.vision.looks import MARK, SAME_PLACE, UNSURE, chain, numbers, sides, votes_for, winner
 from film.vision.track import TOP_SPEED, Floats, Point, Views, fill, floor_spot
 
 CLOSE_FT = 6.0  # tracks and ids can only change person this near somebody else
@@ -544,17 +543,21 @@ def _renamed(
 
 def identify(
     tracks: Mapping[int, list[Position]],
-    anchors: list[Anchor],
+    groups: list[list[Anchor]],
     views: Sequence[View],
     roster: Mapping[str, set[str]] | None,
 ) -> tuple[dict[int, list[Position]], dict[int, str], dict[int, str | None], list[Anchor]]:
-    """One track per person, the side and the number of each track, and the chained looks with
-    every mark and holder under the id of the person it is on.
+    """One track per person, the side and the number of each track, and the looks with every
+    mark and holder under the id of the person it is on.
 
-    In those looks `sure` is lowered on marks near two people, because what Astra says there may
+    `groups` are the looks of each request as Astra gave them, not chained yet. Without a camera
+    nothing can be matched: the tracks come back unnamed, and no looks.
+
+    In the looks returned, `sure` is lowered on marks near two people, because what Astra says there may
     be of the other one. A track without a mark is side "other" and has no number.
     """
-    people, who, looks = pull(tracks, anchors, views)
+    looks = chain(groups, views[0].lens.size[0]) if views else []
+    people, who, looks = pull(tracks, looks, views)
     side = sides(looks)
     number = numbers(looks, side, roster)
     names = {track: who.get(track, "") for track in people}

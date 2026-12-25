@@ -13,6 +13,8 @@ from film.vision.looks import anchor_times, chain, numbers, sides
 from film.vision.track import follow_people
 from tests.test_track import camera, film
 
+WIDTH = 1920  # of the pictures from `camera`
+
 Path = Callable[[float], tuple[float, float]]
 
 
@@ -78,7 +80,7 @@ def test_ids_carry_across_requests() -> None:
         Anchor(1.5, [mark("W2", x=900), mark("W4", x=410)], None, "W4"),
         Anchor(3, [mark("W4", x=500), mark("W2", x=950)], None, "W4"),
     ]
-    out = chain([first, second])
+    out = chain([first, second], WIDTH)
     assert [a.t for a in out] == [0, 1.5, 3]
     assert out[2].players[0].id == "W2" == out[2].holder == out[1].holder
     other = out[2].players[1].id
@@ -91,7 +93,9 @@ def test_a_near_tie_on_the_shared_frame_gives_new_ids() -> None:
     for gap in (10, 15, 20, 30) * 50:
         spots = rng.normal(0, 8, (4, 2)) + [(500, 500), (500 + gap, 500)] * 2
         a, b, p, q = (mark(i, x=x, y=y) for i, (x, y) in zip("ABPQ", spots, strict=True))
-        after = chain([[Anchor(0, [a, b], None)], [Anchor(0, [p, q], None), Anchor(1, [p], None)]])
+        after = chain(
+            [[Anchor(0, [a, b], None)], [Anchor(0, [p, q], None), Anchor(1, [p], None)]], WIDTH
+        )
         name = after[1].players[0].id
         wrong += name == "B"
         joined += name == "A"
@@ -107,7 +111,7 @@ def test_numbers_anywhere_in_the_requests_settle_a_near_tie() -> None:
         Anchor(t, [mark("P", number="5", x=500), mark("Q", number="3", x=900)], None)
         for t in (3, 4)
     ]
-    assert [p.id for p in chain([first, second])[-1].players] == ["B", "A"]
+    assert [p.id for p in chain([first, second], WIDTH)[-1].players] == ["B", "A"]
 
 
 def test_a_missing_players_id_is_not_given_to_somebody_near() -> None:
@@ -116,24 +120,24 @@ def test_a_missing_players_id_is_not_given_to_somebody_near() -> None:
         Anchor(1.5, [mark("A", x=500)], None),
     ]
     near = [Anchor(1.5, [mark("P", x=555)], None), Anchor(3, [mark("P", number="23", x=600)], None)]
-    assert chain([first, near])[-1].players[0].id != "A"
+    assert chain([first, near], WIDTH)[-1].players[0].id != "A"
 
 
 def test_side_and_number_settle_a_crowded_shared_frame() -> None:
     a = Anchor(0, [mark("A", "light", "3", x=500), mark("B", "dark", "5", x=510)], None)
     b = Anchor(0, [mark("P", "dark", "5", x=503), mark("Q", "light", "3", x=507)], None)
     later = Anchor(1.5, [mark("P", "dark"), mark("Q", "light", x=99)], None)
-    assert [p.id for p in chain([[a], [b, later]])[1].players] == ["B", "A"]
+    assert [p.id for p in chain([[a], [b, later]], WIDTH)[1].players] == ["B", "A"]
 
 
 def test_a_failed_request_starts_new_ids() -> None:
-    out = chain([[Anchor(0, [mark("W1")], None)], [], [Anchor(9, [mark("W1")], None)]])
+    out = chain([[Anchor(0, [mark("W1")], None)], [], [Anchor(9, [mark("W1")], None)]], WIDTH)
     assert out[0].players[0].id != out[1].players[0].id
 
 
 def test_a_number_only_the_second_reading_has_is_kept() -> None:
     first, again = Anchor(0, [mark("A")], None), Anchor(0, [mark("P", number="3")], None)
-    (shared,) = chain([[first], [again]])
+    (shared,) = chain([[first], [again]], WIDTH)
     assert [(p.id, p.number) for p in shared.players] == [("A", "3")]
 
 
@@ -141,8 +145,15 @@ def test_two_ids_never_land_on_one_player_of_a_shared_frame() -> None:
     first = Anchor(0, [mark("A", "light", "3", x=500)], None)
     # Another side and number, so not the same id, but on the same spot. Q stands clear of it.
     again = Anchor(0, [mark("P", "dark", "5", x=510), mark("Q", "dark", x=900)], None)
-    (shared,) = chain([[first], [again]])
+    (shared,) = chain([[first], [again]], WIDTH)
     assert [p.px[0] for p in shared.players] == [500, 900]
+
+
+def test_two_answers_on_who_holds_the_ball_are_no_answer() -> None:
+    both = [mark("A", x=100), mark("B", x=900)]
+    for one, two, holder in (("A", "B", None), ("A", "A", "A"), ("A", None, "A"), (None, "B", "B")):
+        (shared,) = chain([[Anchor(0, both, None, one)], [Anchor(0, both, None, two)]], WIDTH)
+        assert shared.holder == holder
 
 
 # --- Tracks onto players
@@ -404,16 +415,30 @@ def test_the_looks_come_back_with_the_ids_of_the_players() -> None:
     assert after[-1].holder == "A"
 
 
-def test_identify_gives_sides_and_numbers_by_track() -> None:
+def test_identify_chains_requests_and_gives_sides_and_numbers_by_track() -> None:
     views = camera(6)
-    looks = [exchange(t, views, t > 3) for t in (0, 0.7, 1.5, 4.5, 5.2)]
-    alone = {3: track(3, views, lambda t: (70, 45), end=1)}  # nobody marks him
+    # The ids are the other way round in the second request, which reads no numbers.
+    groups = [
+        [exchange(t, views, False) for t in (0, 0.5, 1, 1.5)],
+        [exchange(t, views, True, read=False) for t in (1.5, 2, 4.5, 5.2)],
+    ]
+    tracks = steady(views) | {3: track(3, views, lambda t: (70, 45), end=1)}  # nobody marks him
     roster = {"home": {"12", "23"}}
-    people, side, number, after = identify(steady(views) | alone, looks, views, roster)
-    assert set(people) == set(side) == set(number)
+    people, side, number, looks = identify(tracks, groups, views, roster)
+    assert set(people) == {1, 2, 3}
     assert number == {1: "12", 2: "23", 3: None}
     assert side == {1: "home", 2: "home", 3: "other"}
-    assert after == pull(steady(views) | alone, looks, views)[2]
+    assert [a.t for a in looks] == [0, 0.5, 1, 1.5, 2, 4.5, 5.2]
+    for look in looks:
+        assert {p.id: p.px for p in look.players} == {
+            p.id: p.px for p in exchange(look.t, views, False).players
+        }
+
+
+def test_identify_names_nobody_without_a_camera() -> None:
+    tracks = {1: track(1, camera(1), left)}
+    look = Anchor(0, [mark("A", number="12")], None, "A")
+    assert identify(tracks, [[look], [look]], [], None) == (tracks, {1: "other"}, {1: None}, [])
 
 
 # --- Sides and numbers

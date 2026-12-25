@@ -148,10 +148,12 @@ def _agreed(a: Anchor, b: Anchor, width: int) -> Anchor:
     # A number that only the second reading has still counts.
     read = {p.id: p.number for p in b.players}
     old = [replace(p, number=p.number or read.get(p.id)) for p in a.players]
-    return Anchor(a.t, old + new, a.ball or b.ball, a.holder or b.holder)
+    # Two answers on who holds the ball are no answer: a wrong holder is worse than none.
+    holder = None if a.holder and b.holder and a.holder != b.holder else a.holder or b.holder
+    return Anchor(a.t, old + new, a.ball or b.ball, holder)
 
 
-def chain(groups: list[list[Anchor]], width: int = 1920) -> list[Anchor]:
+def chain(groups: list[list[Anchor]], width: int) -> list[Anchor]:
     """One set of ids across requests, matched on the frame each shares with the one before.
 
     `width` is the picture's, in the pixels of the marks. Who is not clearly the same player
