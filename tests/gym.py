@@ -237,8 +237,12 @@ def film(
     position: Callable[[float], np.ndarray],
     fps: int = 10,
     floor: Image | None = None,
+    on_arc: int = 0,
 ) -> CamVideo:
-    """The camera sweeps from one end to the other and back, with players in the way."""
+    """The camera sweeps from one end to the other and back, with players in the way.
+
+    `on_arc` more of them stand on each three-point line, moving a few feet along it.
+    """
     times = [i / fps for i in range(round(seconds * fps))]
     truth: dict[float, View] = {}
     pictures: list[Image] = []
@@ -251,8 +255,12 @@ def film(
         truth[t] = view
         picture = photograph(where, f, view.rot, floor)
         boxes[t] = []
-        for i in range(8):
-            foot = (x - 14 + 4 * i + 2 * math.sin(t + i), 12.0 + 4 * i, 0.0)
+        feet = [(x - 14 + 4 * i + 2 * math.sin(t + i), 12.0 + 4 * i) for i in range(8)]
+        for i in range(on_arc):
+            turn = math.pi * ((i + 0.5) / on_arc - 0.5) + 0.15 * math.sin(t + i)
+            out, y = 5.25 + 19.75 * math.cos(turn), 25 + 19.75 * math.sin(turn)
+            feet += [(out, y), (84 - out, y)]
+        for i, foot in enumerate(feet):
             (x1, y1), (x2, y2) = (
                 to_pixel(view, (foot[0] - 1, foot[1], 6)),
                 to_pixel(view, (foot[0] + 1, foot[1], 0)),

@@ -1,7 +1,7 @@
 """The painted court: whether the lines on the floor are where a view draws them."""
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import cv2
@@ -26,7 +26,6 @@ CHECK_FT = 3.0  # how far around a line its paint is looked for
 LINE_LEVEL = 4.0  # grey levels a painted line stands out from the floor beside it
 ARC_FT = 0.5  # paint this near to where the three-point line is drawn is taken to be it
 ARC_SHARE = 0.6  # share of the three-point line that must be there, over the marked frames
-COLLEGE_THREE = 22.15  # feet
 
 
 # (axis, at, start, end): axis 0 is a line across the court at x = at, axis 1 along it at y = at.
@@ -203,37 +202,22 @@ def _three_point_lines(court: Court) -> tuple[Floats, Floats]:
     )
 
 
-def _arc_share(view: View, gray: Image, reach: float) -> float | None:
-    """The share of the three-point line with paint within reach; None if too little is in view."""
-    offs = np.arange(-round(CHECK_FT * 10), round(CHECK_FT * 10) + 1) / 10
-    seen, _, rises = _rises(view, gray, *_three_point_lines(view.lens.court), offs)
-    if seen.sum() < 20:
-        return None
-    shares = []
-    for rise in rises:
-        clear = rise > max(LINE_LEVEL, 2 * float(np.median(np.clip(rise, 0, None))))
-        shares.append(float(clear[:, np.abs(offs) <= reach].any(1).mean()))
-    return max(shares)
-
-
-def arc_agrees(seen: list[tuple[View, Image]]) -> bool | None:
+def arc_agrees(seen: list[tuple[View, Image]]) -> bool:
     """Whether the painted three-point line is where one solve draws it, over all its frames.
 
     No mark but its top is ever read, so it is a second opinion. A wrong court has single frames
-    that pass by luck, so they are judged together. None when no line is found, which includes a
-    floor with only a college line.
+    that pass by luck, so they are judged together. False also when the line is hidden by
+    players, too faint, or another one, such as a college line.
     """
-
-    def there(reach: float, three: float | None = None) -> bool:
-        shares = []
-        for view, gray in seen:
-            if three:
-                court = replace(view.lens.court, three=three)
-                view = replace(view, lens=replace(view.lens, court=court))
-            shares.append(_arc_share(view, gray, reach))
-        known = [share for share in shares if share is not None]
-        return bool(known) and float(np.mean(known)) >= ARC_SHARE
-
-    if there(ARC_FT):
-        return True
-    return False if there(CHECK_FT) and not there(ARC_FT, COLLEGE_THREE) else None
+    offs = np.arange(-round(CHECK_FT * 10), round(CHECK_FT * 10) + 1) / 10
+    shares = []
+    for view, gray in seen:
+        inside, _, rises = _rises(view, gray, *_three_point_lines(view.lens.court), offs)
+        if inside.sum() < 20:
+            continue
+        found = []
+        for rise in rises:
+            clear = rise > max(LINE_LEVEL, 2 * float(np.median(np.clip(rise, 0, None))))
+            found.append(float(clear[:, np.abs(offs) <= ARC_FT].any(1).mean()))
+        shares.append(max(found))
+    return bool(shares) and float(np.mean(shares)) >= ARC_SHARE

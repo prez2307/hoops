@@ -407,17 +407,17 @@ def judge(video: Path, marked: dict[float, View]) -> dict[float, View]:
     """The views of one `solve_marks`, checked against the painted three-point line.
 
     Do this once for each solve and give the result to every `follow`. A view the marks prove
-    keeps its error if the paint agrees, and claims at least 4 ft if none is found. One they do
-    not prove needs the paint to agree, and claims at least 4 ft: a misread mark bends the camera
-    towards itself, and the line at one end says little about the other. Paint that disagrees
-    rules out the whole solve.
+    keeps its error if the paint agrees, and claims at least 4 ft if not: the line may be hidden
+    or another one. One they do not prove needs the paint to agree, and claims at least 4 ft: a
+    misread mark bends the camera towards itself, and the line at one end says little about the
+    other.
     """
     shots = {t: _marked_frame(video, t) for t, view in marked.items() if math.isfinite(view.f)}
     seen = {t: (marked[t], shot[0]) for t, shot in shots.items() if shot}
     agrees = arc_agrees(list(seen.values()))
     out = {t: replace(view, ok=False) for t, view in marked.items()}
     for t, (view, gray) in seen.items():
-        if agrees is False or not (view.ok or agrees) or view.err_ft > OK_FT:
+        if not (view.ok or agrees) or view.err_ft > OK_FT:
             continue
         lines = line_check(view, gray)
         sure = view.ok and agrees

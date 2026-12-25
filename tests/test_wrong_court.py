@@ -33,6 +33,7 @@ PLACE: At = (42.0, 75.0, 14.0)
 def gyms(tmp_path_factory: pytest.TempPathFactory) -> Gyms:
     floors = {
         "plain": painted_floor(),
+        "crowded": painted_floor(),
         "volleyball": painted_floor(extra=(32.0, 52.0)),
         "wide lane": painted_floor(lane=16.0),
         "faint": painted_floor(white=(136, 181, 216)),
@@ -43,7 +44,8 @@ def gyms(tmp_path_factory: pytest.TempPathFactory) -> Gyms:
     @cache
     def gym(name: str, place: At) -> CamVideo:
         folder = tmp_path_factory.mktemp(name.replace(" ", "_"))
-        return film(folder, 2.5, lambda t: np.array(place), floor=floors[name])
+        on_arc = 4 if name == "crowded" else 0
+        return film(folder, 2.5, lambda t: np.array(place), floor=floors[name], on_arc=on_arc)
 
     return gym
 
@@ -91,8 +93,9 @@ def test_a_court_read_wrong_is_not_trusted(
         ("college", (*ONE_END, *BOARD), False),  # the marks prove it, nothing else does
         ("faint", (*ONE_END, *BOARD), False),
         ("plain", ONE_END, False),  # the paint agrees, and the marks do not prove it
+        ("crowded", (*ONE_END, *BOARD), False),  # players hide the line
     ],
-    ids=["plain", "both arcs", "college arc only", "faint", "no hoop read"],
+    ids=["plain", "both arcs", "college arc only", "faint", "no hoop read", "players on the arc"],
 )
 def test_one_end_read_right_stays_ok(
     gyms: Gyms, gym: str, names: tuple[str, ...], sure: bool
