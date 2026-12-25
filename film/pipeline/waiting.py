@@ -1,71 +1,120 @@
-"""When Astra may be asked: not while the plan is used up, nobody is signed in, or nothing is
-answered. Only the thread that runs the game uses this."""
+"""The gate to Astra. It is open, or shut until a time because the plan is used up, nobody is signed
+in or nothing is answered. When the time comes one request goes alone, and its answer opens it.
+
+One gate serves the whole program, so that a game knows what the one before it found out.
+"""
 
 import threading
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from film.models.codex import NoAnswer, PlanLimit, SignedOut
 
-Task = tuple[str, int]  # step and chunk
-Refusal = PlanLimit | SignedOut | NoAnswer
-
-PLAN_WAIT = timedelta(minutes=15)  # when Codex does not say when the plan is back
-SOON = timedelta(minutes=1)  # between looks for a sign-in, and the least wait for the plan
+PLAN_WAIT = timedelta(minutes=15)  # when Codex does not say when to come back
+SOON = timedelta(minutes=1)  # Codex names the minute, which may have begun already
 OUTAGE_WAIT, LONGEST_OUTAGE_WAIT = timedelta(minutes=5), timedelta(hours=1)  # it doubles
-OUTAGES = 3  # such waits in a row before a game with nothing else to do steps aside
-REFUSED = 3  # times without an answer, while others get one, before it is the question's fault
+NOTHING = "Astra gives no answer"
+TRIES = 3  # for a question in one pass, while others are answered
+OUTAGE = 3  # different questions without an answer, and none with one: nothing is answered
+
+Asker = tuple[int, str, int]  # game, step and chunk
+Key = tuple[Asker, str]
 
 
-class Waiting:
-    def __init__(self, answered: threading.Event, refused: dict[Task, int]) -> None:
-        self.answered = answered  # set by every answer
-        # Refused and still to be done, the longest ago first: how often without any answer.
-        self.held = dict(refused)
-        self.asking: set[Task] = set()  # at work, and likely to ask
-        self.until: datetime | None = None
-        self.quiet = bool(refused)  # nothing has been answered since a step had no answer at all
-        self.outages = OUTAGES if refused else 0  # waits in a row for that
-        if refused:
-            answered.clear()
+class Shut(Exception):
+    """Astra cannot be asked now. Nothing was sent, or what was sent did not count."""
 
-    def may_ask(self) -> bool:
-        """During an outage one step at a time tries."""
-        return not self.until and not (self.quiet and self.asking)
 
-    def given_up(self) -> bool:
-        return self.quiet and self.outages > OUTAGES
+@dataclass(frozen=True)
+class Again:
+    """When to run a game again, and why it is not finished."""
 
-    def silent(self) -> list[Task]:
-        return [task for task, times in self.held.items() if times]
+    at: datetime
+    why: str
 
-    def at_fault(self, task: Task) -> bool:
-        """Whether it is this question that gets no answer, as others do."""
-        return not self.quiet and self.held.get(task, 0) >= REFUSED
 
-    def over(self) -> bool:
-        """Whether a wait has just ended, by an answer or by the clock."""
-        if self.quiet and self.answered.is_set():
-            self.quiet, self.outages, self.until = False, 0, None
-            return True
-        if self.until and datetime.now(UTC) >= self.until:
-            self.until = None
-            return True
-        return False
+class Gate:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()  # for what is below
+        self.lone = threading.Lock()  # held while one request goes alone, and the others wait
+        self.until: datetime | None = None  # shut; when that has passed, one may try
+        self.why: Exception = NoAnswer(NOTHING)
+        self.outages = 0  # waits since the last answer
+        # Questions without an answer since the last answer to anything, the longest ago first.
+        self.silent: dict[Key, int] = {}
+        self.refused: Counter[Key] = Counter()  # in this pass, as others had answers
 
-    def refuse(self, task: Task, why: Refusal) -> None:
-        now = datetime.now(UTC)
-        silent = isinstance(why, NoAnswer)
-        self.held[task] = self.held.pop(task, 0) + silent  # it goes to the end
-        if silent:
-            if self.until is None:  # not one that was still at work when the wait began
-                self.until = now + min(OUTAGE_WAIT * 2**self.outages, LONGEST_OUTAGE_WAIT)
-                self.outages += 1
-            self.quiet = True
-            self.answered.clear()
-            return
-        until = now + (PLAN_WAIT if isinstance(why, PlanLimit) else SOON)
-        if isinstance(why, PlanLimit) and why.retry_at:
-            # Codex names the minute, which may have begun already.
-            until = max(why.retry_at, now + SOON)
-        self.until = until if self.quiet or not self.until else max(until, self.until)
-        self.quiet, self.outages = False, 0  # that was an answer of a kind
+    def new_pass(self) -> None:
+        with self.lock:
+            self.refused.clear()
+            self.silent = dict.fromkeys(self.silent, 1)
+
+    def shut(self) -> bool:
+        return datetime.now(UTC) < (self.until or datetime.min.replace(tzinfo=UTC))
+
+    def again(self, open_questions: str) -> Again:
+        with self.lock:
+            if self.until:
+                return Again(self.until, str(self.why))
+            return Again(self._after_outage(), open_questions)
+
+    def turn(self, asker: Asker, question: str | None = None) -> int:
+        """Smaller goes first. What had no answer goes last until something is answered, or one
+        question that never gets one would be the only one tried."""
+        with self.lock:
+            places = enumerate(self.silent, 1)
+            mine = [i for i, (a, q) in places if a == asker and question in (None, q)]
+            return max(mine, default=0)
+
+    def ask[T](
+        self, asker: Asker, question: str, send: Callable[[], T | None], tries: int = TRIES
+    ) -> T | None:
+        """The answer, or None when the question is left open for this pass."""
+        key = asker, question
+        while self.refused[key] + self.silent.get(key, 0) < tries:
+            self.lone.acquire()
+            alone = self.until is not None
+            if not alone:
+                self.lone.release()
+            try:
+                if self.shut():
+                    raise Shut(str(self.why))
+                answer = send()
+                with self.lock:
+                    if answer is None:
+                        self._unanswered(key, alone)
+                        continue
+                    # One sent before the plan was used up says nothing about the plan.
+                    if alone or isinstance(self.why, NoAnswer):
+                        self.until = None
+                    self.outages = 0
+                    self.refused.update(self.silent)
+                    self.silent.clear()
+                    return answer
+            except (PlanLimit, SignedOut) as why:
+                with self.lock:
+                    now = datetime.now(UTC)
+                    named = getattr(why, "retry_at", None)
+                    at = max(named, now + SOON) if named else now + PLAN_WAIT
+                    self.until, self.why = max(at, self.until or at), why
+                raise Shut(str(why)) from why
+            finally:
+                if alone:
+                    self.lone.release()
+        return None
+
+    def _unanswered(self, key: Key, alone: bool) -> None:
+        self.silent[key] = self.silent.pop(key, 0) + 1  # to the end
+        if alone or (self.until is None and len(self.silent) >= OUTAGE):
+            self.until, self.why = self._after_outage(), NoAnswer(NOTHING)
+            # However long it lasts, an outage counts as one try.
+            self.silent = dict.fromkeys(self.silent, 1)
+        if self.until:
+            raise Shut(NOTHING)
+
+    def _after_outage(self) -> datetime:
+        wait = min(OUTAGE_WAIT * 2**self.outages, LONGEST_OUTAGE_WAIT)
+        self.outages += 1
+        return datetime.now(UTC) + wait

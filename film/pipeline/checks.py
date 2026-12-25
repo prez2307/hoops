@@ -3,6 +3,7 @@
 import math
 import pickle
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from functools import cache, partial
@@ -13,10 +14,11 @@ import numpy as np
 from film.domain.checks import ShotAnswer, apply_check, doubtful
 from film.domain.types import Event, Position, Track
 from film.models import prompts
-from film.models.codex import Checks, NoAnswer, ShotCheck, sheet
+from film.models.codex import MOST_AT_ONCE, Checks, ShotCheck, sheet
 from film.pipeline import astra
 from film.pipeline.astra import Question, jpeg, shrunk
 from film.pipeline.runner import CHUNK_S, Context, Partial
+from film.pipeline.waiting import Shut
 from film.pipeline.whole import RIMS, Whole, between
 from film.vision.camera import to_pixel
 from film.vision.track import Views
@@ -60,12 +62,10 @@ def checks(ctx: Context) -> bytes:
         make = _question(ctx, whole, event, question, letters, partial(views, chunk))
         asked.append((event, letters, make))
     asked.sort(key=lambda one: one[0].type != "shot")
-    found: dict[int, ShotCheck] = {}  # by place in `asked`
-    makes = [(i, make) for i, (_, _, make) in enumerate(asked)]
-    groups = [dict(makes[i : i + AT_ONCE]) for i in range(0, len(makes), AT_ONCE)]
-    # Without any answer the replays are still worth having, so this does not wait.
-    with suppress(NoAnswer):
-        astra.side_by_side(ctx, [partial(_look, ctx, group, found) for group in groups])
+    # ponytail: the pictures of all of them are in memory at once, my guess half a gigabyte for a
+    # long game. Keep the questions' hashes and make the pictures again if that is too much.
+    with ThreadPoolExecutor(MOST_AT_ONCE) as pool:
+        found = _look(ctx, list(pool.map(lambda one: one[2](), asked)))  # by place in `asked`
     for i, (event, letters, _) in enumerate(asked):
         answer = found.get(i)
         after[event.id] = (
@@ -81,9 +81,7 @@ def checks(ctx: Context) -> bytes:
     )
     missing = len(asked) - len(found)
     if missing:
-        # Asking again at once is worth it only while Astra answers. The runner asks later.
-        again = len(found) > 0 and ctx.answered.is_set() and not ctx.shut
-        raise Partial(result, f"events without an answer: {missing}", again)
+        raise Partial(result, f"events without an answer: {missing}")
     return result
 
 
@@ -93,28 +91,36 @@ def check_words(ctx: Context) -> list[str]:
     return [prompts.checks([]), *(prompts.check(kind, "", 0, True) for kind in kinds)]
 
 
-def _look(
-    ctx: Context, makes: dict[int, Callable[[], Question]], found: dict[int, ShotCheck]
-) -> bool | None:
-    """Adds the answers for a few events to `found`; None when a request brought nothing. They are
-    kept one by one, so that an event is not asked about again when a later run has it beside
-    others."""
-    questions = {i: make() for i, make in makes.items()}
-    for i, question in questions.items():
-        if known := astra.recall(ctx, "checks", question, ShotCheck):
+def _look(ctx: Context, questions: list[Question]) -> dict[int, ShotCheck]:
+    """The answers there are, by place. Kept ones are read for every event before anything is asked,
+    so that no event without an answer hides them. A few events share a request, and those it
+    brings nothing for are asked about alone. Answers are kept one by one, as a later run may have
+    an event beside others."""
+    found: dict[int, ShotCheck] = {}
+    for i, question in enumerate(questions):
+        if known := astra.recall(ctx, question, ShotCheck):
             found[i] = known
-    left = [i for i in questions if i not in found]
-    if not left or ctx.shut:
-        return None if left else True
-    words = prompts.checks([(questions[i][0], len(questions[i][1])) for i in left])
-    pictures = [picture for i in left for picture in questions[i][1]]
-    reply = astra.send(ctx, "checks", (words, pictures), Checks)
-    for one in reply.events if reply else []:
-        if 0 <= one.event < len(left):
-            i = left[one.event]
-            found[i] = answer = ShotCheck(**one.model_dump(exclude={"event"}))
-            astra.keep(ctx, questions[i], answer)
-    return True if reply else None
+
+    def ask(groups: list[list[int]], tries: int) -> None:
+        def got(place: int, reply: Checks) -> bool:
+            for one in reply.events:
+                if 0 <= one.event < len(groups[place]):
+                    i = groups[place][one.event]
+                    found[i] = answer = ShotCheck(**one.model_dump(exclude={"event"}))
+                    astra.keep(ctx, questions[i], answer)
+            return True
+
+        joined = []
+        for group in groups:
+            words = prompts.checks([(questions[i][0], len(questions[i][1])) for i in group])
+            joined.append((words, [picture for i in group for picture in questions[i][1]]))
+        astra.send(ctx, joined, Checks, got, tries)
+
+    with suppress(Shut):  # the replays are worth having without the rest
+        for size, tries in ((AT_ONCE, 1), (1, 2)):
+            left = [i for i in range(len(questions)) if i not in found]
+            ask([left[i : i + size] for i in range(0, len(left), size)], tries)
+    return found
 
 
 def _letters(whole: Whole, t: float) -> dict[str, Track]:

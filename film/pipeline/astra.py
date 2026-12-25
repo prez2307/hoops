@@ -15,6 +15,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -25,6 +26,7 @@ from film.models import codex
 from film.models.codex import NoAnswer
 from film.pipeline.runner import Context, Partial
 from film.pipeline.store import Store
+from film.pipeline.waiting import NOTHING, TRIES
 from film.vision.video import Image
 
 Question = tuple[str, list[bytes]]  # the words and the JPEG pictures
@@ -54,12 +56,12 @@ def _key(ctx: Context, question: Question, schema: type[BaseModel]) -> str:
     return f"games/{ctx.game_id}/answers/{hashlib.sha256(each).hexdigest()}.json"
 
 
-def recall[T: BaseModel](ctx: Context, step: str, question: Question, schema: type[T]) -> T | None:
+def recall[T: BaseModel](ctx: Context, question: Question, schema: type[T]) -> T | None:
     """The answer from an earlier time."""
     key = _key(ctx, question, schema)
     if not ctx.store.exists(key):
         return None
-    _note(ctx, step, "reused", 0.0)
+    _note(ctx, "reused", 0.0)
     return schema.model_validate_json(ctx.store.get(key))
 
 
@@ -67,59 +69,68 @@ def keep(ctx: Context, question: Question, answer: BaseModel) -> None:
     ctx.store.put(_key(ctx, question, type(answer)), answer.model_dump_json().encode())
 
 
-def _any(answer: object) -> bool:
-    return True
-
-
 def send[T: BaseModel](
-    ctx: Context, step: str, question: Question, schema: type[T], full: Callable[[T], bool] = _any
-) -> T | None:
-    """One request, whatever is kept. An answer that is not `full` is none."""
-    prompt, pictures = question
-    began = time.monotonic()
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        paths = [Path(folder) / f"{i}.jpg" for i in range(len(pictures))]
-        for path, picture in zip(paths, pictures, strict=True):
-            path.write_bytes(picture)
-        answer = codex.ask(prompt, paths, schema)
-    if answer is not None:
-        ctx.answered.set()  # Astra can be reached, whatever it said
-        if not full(answer):
+    ctx: Context,
+    questions: Sequence[Question],
+    schema: type[T],
+    got: Callable[[int, T], bool],
+    tries: int = TRIES,
+) -> None:
+    """Asks these side by side, whatever is kept. `got` is told of each answer as it comes, with
+    the question's place, and says whether it is one."""
+    keys = [_key(ctx, question, schema) for question in questions]
+
+    def request(i: int) -> T | None:
+        prompt, pictures = questions[i]
+        began = time.monotonic()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            paths = [Path(folder) / f"{n}.jpg" for n in range(len(pictures))]
+            for path, picture in zip(paths, pictures, strict=True):
+                path.write_bytes(picture)
+            answer = codex.ask(prompt, paths, schema)
+        if answer is not None and not got(i, answer):
             answer = None
-    _note(ctx, step, "unanswered" if answer is None else "asked", time.monotonic() - began)
-    return answer
+        _note(ctx, "unanswered" if answer is None else "asked", time.monotonic() - began)
+        return answer
+
+    order = sorted(range(len(keys)), key=lambda i: ctx.gate.turn(ctx.asker, keys[i]))
+    with ThreadPoolExecutor(codex.MOST_AT_ONCE) as pool:
+        jobs = [
+            pool.submit(ctx.gate.ask, ctx.asker, keys[i], partial(request, i), tries) for i in order
+        ]
+    for job in jobs:
+        job.result()  # raises what the job raised
 
 
 def ask[T: BaseModel](
-    ctx: Context, step: str, question: Question, schema: type[T], full: Callable[[T], bool] = _any
-) -> T | None:
-    answer = recall(ctx, step, question, schema)
-    if answer is None:
-        answer = send(ctx, step, question, schema, full)
-        if answer is not None:
-            keep(ctx, question, answer)
-    return answer
+    ctx: Context,
+    questions: Sequence[Question],
+    schema: type[T],
+    full: Callable[[int, T], bool] = lambda place, answer: True,
+    tries: int = TRIES,
+) -> list[T | None]:
+    """The answer to each question, kept ones first. None for one that stays open. An answer that
+    is not `full` is none."""
+    out = [recall(ctx, question, schema) for question in questions]
+    left = [i for i, answer in enumerate(out) if answer is None]
 
+    def got(place: int, answer: T) -> bool:
+        i = left[place]
+        if not full(i, answer):
+            return False
+        keep(ctx, questions[i], answer)
+        out[i] = answer
+        return True
 
-def side_by_side[T](ctx: Context, jobs: Sequence[Callable[[], T | None]]) -> list[T | None]:
-    """What each job gives, None for one that Astra did not answer. NoAnswer if none was."""
-    first: list[T | None] = []
-    while ctx.careful and not ctx.answered.is_set() and len(first) < len(jobs):
-        first.append(jobs[len(first)]())
-        if first[-1] is None and not ctx.answered.is_set():
-            raise NoAnswer(NOTHING)
-    with ThreadPoolExecutor(codex.MOST_AT_ONCE) as pool:
-        out = first + list(pool.map(lambda job: job(), jobs[len(first) :]))
-    if out and all(one is None for one in out):
-        raise NoAnswer(NOTHING)
+    send(ctx, [questions[i] for i in left], schema, got, tries)
     return out
 
 
-NOTHING = "Astra gives no answer"
-
-
-def whole(result: bytes, missing: int) -> bytes:
-    """The step's result, marked when some of its questions had no answer."""
+def whole(result: bytes, missing: int, asked: int) -> bytes:
+    """The step's result, marked when some of its questions had no answer. With none answered
+    there is no result."""
+    if missing and missing == asked:
+        raise NoAnswer(NOTHING)
     if missing:
         raise Partial(result, f"questions without an answer: {missing}")
     return result
@@ -140,8 +151,8 @@ def _log_key(game_id: int) -> str:
     return f"games/{game_id}/astra.jsonl"
 
 
-def _note(ctx: Context, step: str, what: str, seconds: float) -> None:
-    line = json.dumps({"step": step, "what": what, "seconds": round(seconds, 1)})
+def _note(ctx: Context, what: str, seconds: float) -> None:
+    line = json.dumps({"step": ctx.step, "what": what, "seconds": round(seconds, 1)})
     path = ctx.store.path(_log_key(ctx.game_id))
     with _log:
         path.parent.mkdir(parents=True, exist_ok=True)

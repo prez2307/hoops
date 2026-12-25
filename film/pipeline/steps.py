@@ -7,7 +7,7 @@ Step results are pickles: only this program writes them, into its own folder.
 
 import pickle
 from collections.abc import Callable, Iterable, Iterator
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -19,13 +19,12 @@ from film.models.codex import (
     AnchorFrame,
     Anchors,
     CourtPoints,
-    NoAnswer,
     PlayLog,
     PlaySheet,
     sheet,
 )
 from film.pipeline import astra
-from film.pipeline.astra import Question, ask, jpeg, shrunk, side_by_side
+from film.pipeline.astra import Question, ask, jpeg, shrunk
 from film.pipeline.checks import check_words, checks
 from film.pipeline.replay import browser_key
 from film.pipeline.runner import CHUNK_S, Context, Step
@@ -48,7 +47,7 @@ FULL_WIDTH = 1920
 LOG_FPS, LOG_FRAMES, LOG_COLUMNS, LOG_WIDTH = 3.0, 16, 4, 480  # frames are on each sheet
 PILE_S = 0.3  # a pile of players shorter than this is a crossing; two closer than this are one
 MOST_PILED_S = 3.0  # of extra looks in a chunk: each second of them costs about a request
-NO_COURT = 3  # frames without an answer, and none with one, before it is taken for an outage
+MARK_TRIES = 2  # for each frame of the court: they are asked one after the other
 TRY_AGAIN = 20  # chunks before Astra is asked again for a court it could not find
 
 
@@ -78,10 +77,10 @@ def _plays(ctx: Context) -> bytes:
         cells = [(str(i), image) for i, (_, image) in enumerate(group)]
         return prompts.PLAYS, [jpeg(sheet(cells, STILL_COLUMNS))]
 
-    def answer_to(group: list[tuple[float, Image]]) -> PlaySheet | None:
-        return ask(ctx, "plays", question(group), PlaySheet, _every_frame(len(group)))
+    def full(place: int, answer: PlaySheet) -> bool:
+        return _every_frame(len(groups[place]), answer)
 
-    answers = side_by_side(ctx, [partial(answer_to, group) for group in groups])
+    answers = ask(ctx, [question(group) for group in groups], PlaySheet, full)
     dead, scores = set(), []
     for group, answer in zip(groups, answers, strict=True):
         if answer is None:
@@ -92,11 +91,11 @@ def _plays(ctx: Context) -> bytes:
             scores.append((group[-1][0], answer.scoreboard))
     # What nobody called dead is live: a play left out is worse than a few requests too many.
     spans = _spans([(t, t not in dead) for t, _ in shots], ctx.start_s, ctx.end_s)
-    return astra.whole(pickle.dumps(Plays(spans, size, scores)), answers.count(None))
+    return astra.whole(pickle.dumps(Plays(spans, size, scores)), answers.count(None), len(answers))
 
 
-def _every_frame(count: int) -> Callable[[PlaySheet | Anchors], bool]:
-    return lambda answer: set(range(count)) <= {one.frame for one in answer.frames}
+def _every_frame(count: int, answer: PlaySheet | Anchors) -> bool:
+    return set(range(count)) <= {one.frame for one in answer.frames}
 
 
 def _spans(shown: list[tuple[float, bool]], start_s: float, end_s: float) -> list[Span]:
@@ -119,34 +118,29 @@ def _spans(shown: list[tuple[float, bool]], start_s: float, end_s: float) -> lis
 class _Marks:
     """Astra's marks on the court, for find_marks and find_again."""
 
-    def __init__(self, ctx: Context, step: str):
-        self.ctx, self.step = ctx, step
+    def __init__(self, ctx: Context):
+        self.ctx = ctx
         self.asked = self.missing = 0
 
     def read(self, image: Image) -> dict[str, tuple[float, float, bool]]:
         height, width = image.shape[:2]
         question = prompts.court(width, height), [jpeg(image)]
-        points = ask(self.ctx, self.step, question, CourtPoints)
+        (points,) = ask(self.ctx, [question], CourtPoints, tries=MARK_TRIES)
         self.asked += 1
         self.missing += points is None
-        if self.missing == self.asked and (self.ctx.careful or self.asked == NO_COURT):
-            raise NoAnswer(astra.NOTHING)
         return {p.name: (p.x, p.y, p.sure) for p in points.points} if points else {}
 
-    def check(self) -> None:
-        """No answer at all is not the same as no court."""
-        if self.asked and self.missing == self.asked:
-            raise NoAnswer(astra.NOTHING)
+    def whole(self, result: bytes) -> bytes:
+        return astra.whole(result, self.missing, self.asked)
 
 
 def _court(ctx: Context) -> bytes:
     """The marked frames, as views. Empty when no court was found."""
     plays: Plays = pickle.loads(ctx.read("plays"))
-    reader = _Marks(ctx, "court")
+    reader = _Marks(ctx)
     marks = find_marks(ctx.video, _places(plays.live, COURT_PLACES), reader.read)
-    reader.check()
     views = solve_marks(marks, plays.size, Court())[1] if marks else {}
-    return astra.whole(pickle.dumps(judge(ctx.video, views) if views else {}), reader.missing)
+    return reader.whole(pickle.dumps(judge(ctx.video, views) if views else {}))
 
 
 def _places(spans: list[Span], count: int) -> list[float]:
@@ -187,9 +181,9 @@ def _detect(ctx: Context) -> bytes:
 def _camera(ctx: Context) -> bytes:
     seen: list[Seen] = pickle.loads(ctx.read("detect"))
     people = _nearest_people(seen)
-    reader = _Marks(ctx, "camera")
+    reader = _Marks(ctx)
     views = [view for a, b in _live(ctx) for view in _views(ctx, reader, people, a, b)]
-    return astra.whole(pickle.dumps(views), reader.missing)
+    return reader.whole(pickle.dumps(views))
 
 
 def _nearest_people(seen: list[Seen]) -> Callable[[float], list[Box]]:
@@ -227,7 +221,6 @@ def _views(
         elif ctx.chunk - tried < TRY_AGAIN:
             return views  # up to 24 requests, and just now they gave nothing
     views = find_again(ctx.video, views, reader.read, people)
-    reader.check()
     good = [] if _lost(views) else [view for view in views if view.ok]
     some = good[:: max(1, len(good) // 5)]
     fresh = judge(ctx.video, {view.t: view for view in some}) if some else {}
@@ -260,10 +253,10 @@ def _anchors(ctx: Context) -> bytes:
     def question(group: list[float]) -> Question:
         return prompts.anchors(len(group), *size), [pictures[t][1] for t in group]
 
-    def answer_to(group: list[float]) -> Anchors | None:
-        return ask(ctx, "anchors", question(group), Anchors, _every_frame(len(group)))
+    def full(place: int, answer: Anchors) -> bool:
+        return _every_frame(len(groups[place]), answer)
 
-    answers = side_by_side(ctx, [partial(answer_to, group) for group in groups])
+    answers = ask(ctx, [question(group) for group in groups], Anchors, full)
     looks = [
         [
             _look(pictures[group[frame.frame]][0], frame, scale)
@@ -273,7 +266,7 @@ def _anchors(ctx: Context) -> bytes:
         for group, answer in zip(groups, answers, strict=True)
         if answer
     ]
-    return astra.whole(pickle.dumps(looks), answers.count(None))
+    return astra.whole(pickle.dumps(looks), answers.count(None), len(answers))
 
 
 def _look(t: float, frame: AnchorFrame, scale: float) -> Anchor:
@@ -342,12 +335,10 @@ def _log(ctx: Context) -> bytes:
         return pickle.dumps([])
     parts = [cells[i : i + LOG_FRAMES] for i in range(0, len(cells), LOG_FRAMES)]
     sheets = [jpeg(sheet(part, LOG_COLUMNS)) for part in parts]
-    answer = ask(ctx, "log", (prompts.log(len(cells)), sheets), PlayLog)
-    if answer is None:
-        raise NoAnswer(astra.NOTHING)
-    return pickle.dumps(
-        [Logged(times[e.frame], e) for e in answer.events if 0 <= e.frame < len(times)]
-    )
+    (answer,) = ask(ctx, [(prompts.log(len(cells)), sheets)], PlayLog)
+    events = answer.events if answer else []
+    logged = [Logged(times[e.frame], e) for e in events if 0 <= e.frame < len(times)]
+    return astra.whole(pickle.dumps(logged), answer is None, 1)
 
 
 def _track(ctx: Context) -> bytes:

@@ -9,10 +9,10 @@ Whole-game steps that need chunks run on the chunks that are finished: early on,
 at the end. That is how the first plays show up while the rest is still being worked on.
 
 A chunk that fails three times is skipped by the chunked steps that need it, whole-game steps run
-on the chunks that exist, and the game finishes. The next run tries it again. A used-up plan, a
-missing sign-in or no answer to anything is not a failure: what asks Astra waits, and the rest goes
-on. When nothing else is left, whole-game steps show what is finished. When Astra still answers
-nothing after some waits, the game steps aside for another (`Unanswered`).
+on the chunks that exist, and the game finishes. The next run tries it again.
+
+A run never waits at its end. When only work for Astra is left and Astra cannot be asked (see
+waiting.py), it shows what is finished and returns when to run the game again.
 """
 
 import hashlib
@@ -31,10 +31,10 @@ from typing import Any, Literal
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
-from film.models.codex import NoAnswer, PlanLimit, SignedOut
+from film.models.codex import NoAnswer
 from film.pipeline.db import Game, Run, save_events
 from film.pipeline.store import Store
-from film.pipeline.waiting import Refusal, Task, Waiting
+from film.pipeline.waiting import NOTHING, Again, Asker, Gate, Shut
 from film.vision.video import probe
 
 CHUNK_S = 30.0
@@ -43,6 +43,7 @@ TRIES = 3
 WHOLE = -1  # the "chunk" of a whole-game step
 FIRST_PLAYS, MORE_PLAYS = 3, 20  # finished chunks before whole-game steps run, and run again
 
+Task = tuple[str, int]  # step and chunk
 Lane = Literal["local", "detect", "copy", "astra"]
 # How many steps each lane works on at once. Detection cannot share the graphics card with itself.
 LANES: dict[Lane, int] = {"local": 1, "detect": 1, "copy": 1, "astra": 4}
@@ -57,6 +58,7 @@ class Context:
     game_id: int = 0
     team_id: int = 0
     video: Path = Path()
+    step: str = ""
     chunk: int | None = None  # None for a whole-game step
     start_s: float = 0.0  # what to process, in video time, overlap included
     end_s: float = 0.0
@@ -64,9 +66,11 @@ class Context:
     inputs: dict[str, dict[int, str]] = field(default_factory=dict)  # step -> chunk -> key
     # For a whole-game step, the chunks that are finished. One without a result failed.
     settled: frozenset[int] = frozenset()
-    answered: threading.Event = field(default_factory=threading.Event)  # set by every answer
-    careful: bool = False  # Astra may be out of reach: ask one question, then the rest
-    shut: bool = False  # Astra cannot be asked now: use the answers there are
+    gate: Gate = field(default_factory=Gate)  # every request to Astra goes through it
+
+    @property
+    def asker(self) -> Asker:
+        return self.game_id, self.step, WHOLE if self.chunk is None else self.chunk
 
     def read(self, step: str, chunk: int | None = None) -> bytes:
         """A needed step's result: the whole-game one, or the one for this chunk or the given one."""
@@ -99,22 +103,12 @@ class Step:
 
 
 class Partial(Exception):
-    """Raised by a step with its result when some of its questions had no answer. It is tried
-    again, then the result is used, and the next start asks for the rest."""
+    """Raised by a step with its result when some of its questions had no answer. The result is
+    used, and the next run asks for the rest."""
 
-    def __init__(self, result: bytes, why: str, again: bool = True) -> None:
+    def __init__(self, result: bytes, why: str) -> None:
         super().__init__(why)
-        self.result, self.again = result, again
-
-
-class Unanswered(Exception):
-    """Astra has answered nothing for some time, and there is nothing else to do. Run the game
-    again later, giving back `refused`, which says how often each had no answer."""
-
-    def __init__(self, refused: dict[Task, int]) -> None:
-        names = (step if chunk == WHOLE else f"{step} chunk {chunk}" for step, chunk in refused)
-        super().__init__(f"Astra gives no answer to: {', '.join(names)}")
-        self.refused = refused
+        self.result = result
 
 
 Progress = Callable[[str, int | None, str], None]  # step, chunk, done/failed/skipped/waiting
@@ -126,17 +120,16 @@ def run_game(
     ctx: Context,
     on_progress: Progress,
     span: tuple[float, float] | None = None,
-    refused: dict[Task, int] | None = None,
-) -> None:
+) -> Again | None:
     """Steps must be listed after everything they need. With a span, in video time, only the
     chunks that touch it are worked on; whole-game steps also use what other chunks have saved.
-    `refused` is from the Unanswered of the time before: then one question is tried first."""
+    None when the game is finished, or when to run it again with the same `ctx`."""
     seen: set[str] = set()
     for step in steps:
         if step.name in seen or not set(step.needs) <= seen:
             raise ValueError(f"Step {step.name!r} is repeated or listed before what it needs")
         seen.add(step.name)
-    _Job(game_id, steps, ctx, on_progress, span, refused or {}).run()
+    return _Job(game_id, steps, ctx, on_progress, span).run()
 
 
 @dataclass
@@ -159,7 +152,6 @@ class _Job:
         ctx: Context,
         on_progress: Progress,
         span: tuple[float, float] | None,
-        refused: dict[Task, int],
     ):
         self.on_progress = on_progress
         self.steps = {step.name: step for step in steps}
@@ -183,6 +175,7 @@ class _Job:
         starts = {chunk: self.start_s + chunk * CHUNK_S for chunk in self.chunks}
         low, high = span or (-math.inf, math.inf)
         self.wanted = {c for c, start in starts.items() if start < high and start + CHUNK_S > low}
+        self.wanted.add(WHOLE)
         self.hashes: dict[Task, str] = {}
         self.keys: dict[Task, str] = {}  # results that exist
         # done, failed or skipped, or absent for a chunk outside the span with nothing saved
@@ -192,80 +185,53 @@ class _Job:
         self.ready: dict[Task, _Work] = {}
         self.busy: Counter[Lane] = Counter()
         self.results: queue.SimpleQueue[tuple[_Work, str | BaseException]] = queue.SimpleQueue()
-        self.order: dict[Task, int] = {}  # the place of each task in the list of work
-        self.astra = Waiting(self.ctx.answered, refused)
-        self.shut = False  # whole-game steps are to do without Astra
-        self.looks_next = self.looks_first()  # what else was refused waits for second looks
-        # What the last replays were made from. Without one of them its plays would go away again.
-        self.shown_key = f"games/{game_id}/shown.json"
+        self.asks: set[Task] = set()  # known to ask Astra, though not in its lane
+        self.left: set[Task] = set()  # with questions still open
+        # What the last replays were made from: the chunks' results, and the settled chunks.
+        self.shown_key = f"games/{game_id}/published.json"
         there = ctx.store.exists(self.shown_key)
-        self.shown = set(json.loads(ctx.store.get(self.shown_key))) if there else set()
+        shown = json.loads(ctx.store.get(self.shown_key)) if there else {"used": [], "settled": []}
+        self.shown = {(name, chunk) for name, chunk in shown["used"]}
+        self.was_settled: set[int] = set(shown["settled"])
 
-    def run(self) -> None:
+    def run(self) -> Again | None:
+        gate, game = self.ctx.gate, self.ctx.game_id
+        gate.new_pass()
         chunked = [name for name, step in self.steps.items() if step.chunked]
         early = [n for n, step in self.steps.items() if not step.chunked and n not in self.late]
         # A chunk at a time, so that the first possessions are finished first.
         todo = [(name, WHOLE) for name in early] + [(n, c) for c in self.chunks for n in chunked]
         late = [(name, WHOLE) for name in self.late]
-        self.order = {task: i for i, task in enumerate([*late, *todo])}
-        ran: tuple[list[int], bool] | None = None  # whole-game steps: on what, and if shut
+        order = {task: i for i, task in enumerate([*late, *todo])}
+        ran: tuple[list[int], list[int]] | None = None  # what whole-game steps ran on
         next_plays = FIRST_PLAYS
         while True:
-            todo = [task for task in sorted(todo, key=self.place) if not self.start(task)]
-            before, self.looks_next = self.looks_next, self.looks_first()
-            if before and not self.looks_next:
-                continue  # what waited for them may start
+            todo.sort(key=lambda t: (gate.turn((game, t[0], t[1])), order[t]))
+            todo = [task for task in todo if not self.start(task)]
             working = self.busy.total() > 0
-            stuck = bool(todo or self.owed()) and not working  # all that is left has to wait
-            finished, settled = self.done(chunked, stuck)
-            shut = stuck and not (self.looks_next and self.astra.may_ask())
-            if stuck and not shut:
-                go = True
-            elif stuck:
-                new = self.used(finished) - self.shown
-                go = bool(new) and self.shown <= set(finished) and ran != (finished, True)
-            elif any(task in todo or task in self.ready for task in late):
-                go = False
-            elif todo or working:
-                go = len(finished) >= next_plays and self.shown <= set(finished)
+            finished, settled = self.done(chunked, gaps=not working)
+            used = self.used(finished)
+            if working:
+                go = len(finished) >= next_plays
             else:
-                go = ran is None or finished != ran[0]
-            if late and go:
-                self.finished, self.settled, self.shut = finished, settled, shut
-                ran = finished, shut
+                go = ran != (finished, settled) and bool(used or not todo)
+            go = go and not any(task in todo or task in self.ready for task in late)
+            # Shown plays never disappear: no replays without a result the last ones were made from.
+            if late and go and self.shown <= used:
+                ran = finished, settled
+                self.finished, self.settled = finished, sorted(self.was_settled.union(settled))
                 next_plays = len(finished) + MORE_PLAYS
                 for task in late:
                     self.state.pop(task, None)
-                    self.ready.pop(task, None)
-                todo = [task for task in todo if task not in late] + late
-            elif stuck and self.astra.given_up():
-                raise Unanswered({task: self.astra.held[task] for task in self.astra.silent()})
-            elif stuck or working:
+                    self.left.discard(task)
+                todo += late
+            elif working:
                 self.wait(todo)
+            elif todo or self.left:
+                names = (n if c == WHOLE else f"{n} chunk {c}" for n, c in sorted(self.left))
+                return gate.again(f"{NOTHING} to: {', '.join(names)}")
             else:
-                return
-
-    def place(self, task: Task) -> tuple[bool, int]:
-        """While nothing is answered, what was refused last goes last: it may be the question."""
-        silent = self.astra.silent() if self.astra.quiet else []
-        if task in silent:
-            return True, silent.index(task)
-        return False, self.order[task]
-
-    def owed(self) -> Task | None:
-        """The whole-game step that still lacks answers. What it has is shown meanwhile."""
-        return next((task for task in self.astra.held if task[0] in self.late), None)
-
-    def looks_first(self) -> bool:
-        """Whether that step goes before the other refused ones. Not while there is new work, and
-        while nothing is answered they take turns."""
-        owed = self.owed()
-        turn = not (self.astra.quiet and owed in self.astra.silent()[1:])
-        return owed is not None and turn and not self.new_work()
-
-    def new_work(self) -> bool:
-        """Chunks at work or free to be, other than what was refused and what needs that."""
-        return any(t not in self.astra.held and t[0] not in self.late for t in self.ready)
+                return None
 
     def done(self, chunked: list[str], gaps: bool) -> tuple[list[int], list[int]]:
         """The finished chunks, and those with the ones that are taken as missing. Without gaps,
@@ -282,10 +248,10 @@ class _Job:
                     finished.append(chunk)
         return finished, settled
 
-    def used(self, finished: list[int]) -> set[int]:
-        """The chunks among these that whole-game steps have something from."""
-        needs = {name for late in self.late for name in self.steps[late].needs}
-        return {chunk for chunk in finished if any((name, chunk) in self.keys for name in needs)}
+    def used(self, finished: list[int]) -> set[Task]:
+        """The results of these chunks that whole-game steps use."""
+        needs = {need for name in self.late for need in self.steps[name].needs}
+        return {(name, c) for name in needs for c in finished if (name, c) in self.keys}
 
     def start(self, task: Task) -> bool:
         """Settle a task that needs no work, or start it if it can go now. False: not yet."""
@@ -301,20 +267,16 @@ class _Job:
             if work is None:
                 return True
             self.ready[task] = work
-        shut = self.shut and name in self.late
-        asks = (step.lane == "astra" or task in self.astra.held) and not shut
-        if asks and not self.astra.may_ask():
-            return False
-        first = self.looks_next or self.shut
-        if first and task in self.astra.held and name not in self.late:
-            return False
+        work, gate = self.ready[task], self.ctx.gate
+        # Whole-game steps do without the answers they cannot get.
+        if (step.lane == "astra" or task in self.asks) and name not in self.late:
+            if gate.shut():
+                return self.make_do(work)
+            if gate.until and self.busy["astra"]:
+                return False  # one goes alone
         if self.busy[step.lane] >= LANES[step.lane]:
             return False
         self.busy[step.lane] += 1
-        if asks:
-            self.astra.asking.add(task)
-        work = self.ready[task]
-        work.ctx = replace(work.ctx, careful=self.astra.quiet and not shut, shut=shut)
         # Daemons: a stop must not wait minutes for what is in hand. It is redone.
         threading.Thread(target=self.work, args=(work,), name=f"film-{name}", daemon=True).start()
         return True
@@ -328,61 +290,51 @@ class _Job:
         self.results.put((work, outcome))
 
     def wait(self, todo: list[Task]) -> None:
-        """Until something finishes or Astra may be asked again."""
-        while True:
-            # Never long: on Windows Ctrl-C waits for this, and a computer that slept does not
-            # count the time.
-            try:
-                work, outcome = self.results.get(timeout=1.0)
-                break
-            except queue.Empty:
-                if self.astra.over():
-                    return
-        self.astra.over()
+        """Until something finishes, but never long: Astra may be asked again by then, and on
+        Windows Ctrl-C waits for this."""
+        try:
+            work, outcome = self.results.get(timeout=1.0)
+        except queue.Empty:
+            return
         task = work.step.name, work.chunk
         self.busy[work.step.lane] -= 1
-        self.astra.asking.discard(task)
-        if isinstance(outcome, NoAnswer) and self.astra.at_fault(task):
-            self.record(work, "failed", error="".join(traceback.format_exception(outcome)))
-            self.settle(work, "failed")
-        elif isinstance(outcome, Refusal):
-            self.astra.refuse(task, outcome)
-            todo.append(task)
+        if isinstance(outcome, Shut | NoAnswer):
+            self.asks.add(task)
+            if self.make_do(work):
+                return
+            if isinstance(outcome, Shut):
+                todo.append(task)
+            else:  # it had its tries: the next run asks again
+                self.ready.pop(task)
+                self.left.add(task)
             self.tell(task, "waiting")
         elif isinstance(outcome, BaseException):
             raise outcome
         else:
             self.settle(work, outcome)
-            if outcome == "partial" and task[0] in self.late:
-                self.missing(work)
 
-    def missing(self, work: _Work) -> None:
-        """A whole-game step lacks answers. They are asked for after a wait, unless new work brings
-        a run of its own, or others get answers and these do not."""
-        task = work.step.name, work.chunk
-        if work.ctx.shut:
-            self.astra.held.setdefault(task, 0)
-        elif self.astra.at_fault(task):
-            self.astra.held.pop(task)
-        elif not self.astra.asking and not self.new_work():
-            self.astra.refuse(task, NoAnswer(work.step.name))
+    def make_do(self, work: _Work) -> bool:
+        """Use what an earlier run left, with some answers missing, if there is that."""
+        if not self.ctx.store.exists(work.key):
+            return False
+        self.settle(work, "partial")
+        return True
 
     def settle(self, work: _Work, state: str) -> None:
         task = work.step.name, work.chunk
         self.ready.pop(task, None)
-        if state != "partial" or work.step.name not in self.late:
-            self.astra.held.pop(task, None)
         if state == "partial":
             # Its hash is of what there is, so that what needs it runs again when more comes.
             some = work.digest.encode() + self.ctx.store.get(work.key)
             self.hashes[task] = hashlib.sha256(some).hexdigest()[:32]
             state = "done"
+            if work.chunk in self.wanted:
+                self.left.add(task)
         self.state[task] = state
-        if self.late and task == (self.late[-1], WHOLE):
-            self.shut = False
-            if state == "done":
-                self.shown = self.used(self.finished)
-                self.ctx.store.put(self.shown_key, json.dumps(sorted(self.shown)).encode())
+        if state == "done" and self.late and task == (self.late[-1], WHOLE):
+            self.shown, self.was_settled = self.used(self.finished), set(self.settled)
+            shown = {"used": sorted(self.shown), "settled": self.settled}
+            self.ctx.store.put(self.shown_key, json.dumps(shown).encode())
         if state == "done":
             self.keys[task] = work.key
         else:
@@ -413,7 +365,7 @@ class _Job:
         blocked = [name for name in step.needs if not inputs[name]]
 
         number = None if chunk == WHOLE else chunk
-        ctx = self.context(number, inputs)
+        ctx = replace(self.context(number, inputs), step=step.name)
         parts = [step.name, step.version, self.video, chunk, hashes]
         if step.also and not blocked:
             parts.append(step.also(ctx))
@@ -425,10 +377,8 @@ class _Job:
         key = f"games/{self.ctx.game_id}/{step.name}/v{step.version}/{digest}/{part}.bin"
         work = _Work(step, chunk, ctx, digest, key)
 
-        outside = chunk != WHOLE and chunk not in self.wanted
-        saved = (
-            self.saved(step, chunk, digest) if not blocked and self.ctx.store.exists(key) else None
-        )
+        outside = chunk not in self.wanted
+        saved = None if blocked else self.saved(work)
         if saved == "done" or (saved == "partial" and outside):
             self.settle(work, saved)
         elif outside:
@@ -437,6 +387,8 @@ class _Job:
             self.record(work, "skipped", error=f"needs {', '.join(blocked)}")
             self.settle(work, "skipped")
         else:
+            if saved:
+                self.asks.add((step.name, chunk))
             return work
         return None
 
@@ -446,21 +398,18 @@ class _Job:
         began = time.monotonic()
         state, error = "failed", None
         for _ in range(TRIES):
-            again = False
             try:
                 try:
                     result, state, error = work.step.run(work.ctx), "done", None
                 except Partial as some:
                     result, state, error = some.result, "partial", str(some)
-                    again = some.again
                 self.ctx.store.put(work.key, result)
-            except (PlanLimit, SignedOut, NoAnswer) as problem:
+                break
+            except (Shut, NoAnswer) as problem:
                 self.record(work, "waiting", error=str(problem))
                 raise
             except Exception:  # noqa: BLE001 (any step error; not Ctrl-C)
-                state, error, again = "failed", traceback.format_exc(), True
-            if not again:
-                break
+                state, error = "failed", traceback.format_exc()
         # What has a result is done for everybody else; the error says that some is missing.
         done = "failed" if state == "failed" else "done"
         self.record(work, done, time.monotonic() - began, error)
@@ -498,13 +447,13 @@ class _Job:
             )
         ).one_or_none()
 
-    def saved(self, step: Step, chunk: int, digest: str) -> str | None:
-        """done, partial, or None when it has to run."""
+    def saved(self, work: _Work) -> str | None:
+        """done, or partial when there is a result that lacks answers."""
         with Session(self.ctx.db) as session:
-            run = self.row(session, step, chunk)
-            if run is None or run.state != "done" or run.input_hash != digest:
+            run = self.row(session, work.step, work.chunk)
+            if not run or run.input_hash != work.digest or not self.ctx.store.exists(work.key):
                 return None
-            return "partial" if run.error else "done"
+            return "done" if run.state == "done" and not run.error else "partial"
 
     def record(
         self, work: _Work, state: str, seconds: float | None = None, error: str | None = None
