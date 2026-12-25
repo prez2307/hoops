@@ -42,11 +42,11 @@ class Lens:
 class View:
     """One frame's camera.
 
-    `ok` promises that spare marks or the painted three-point line support this view, and that
-    no paint speaks against it. `err_ft` is the typical floor error over the picture, about one
-    standard deviation; the far corners are worse, which `floor_error` works out per pixel. An
-    `err_ft` of 4 ft or more says only one of the two supports it, or that the floor could not
-    be compared: treat positions from it as guesses.
+    `ok` promises that spare marks or the painted three-point line support this view. `err_ft` is
+    the typical floor error over the picture, about one standard deviation; the far corners are
+    worse, which `floor_error` works out per pixel. An `err_ft` of 4 ft or more says only one of
+    the two supports it, or that the floor could not be compared: treat positions from it as
+    guesses.
     """
 
     t: float
