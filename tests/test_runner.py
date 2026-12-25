@@ -1,7 +1,9 @@
 """Saved results and restarts: a killed or sleeping PC must never lose or double data."""
 
 import os
+import threading
 from collections.abc import Callable
+from datetime import timedelta
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,8 @@ from alembic.migration import MigrationContext
 from sqlalchemy import Engine, delete, select, text
 from sqlalchemy.orm import Session
 
+from film.models.codex import PlanLimit, SignedOut
+from film.pipeline import runner
 from film.pipeline.db import Base, Event, Fix, Game, Run, Team, fix_event, open_db
 from film.pipeline.runner import CHUNK_S, OVERLAP_S, Context, Step, run_game
 from film.pipeline.store import LocalStore
@@ -135,7 +139,8 @@ def test_failed_chunk_is_tried_three_times_then_game_continues(game: int, ctx: C
     assert sorted(seen[-1]) == [0, 1, 3, 4]  # the whole-game step uses what exists
     with Session(ctx.db) as session:
         errors = session.scalars(select(Run.error).where(Run.state == "failed")).all()
-    assert errors == ["RuntimeError: bad chunk"]
+    assert len(errors) == 1 and errors[0]
+    assert errors[0].startswith("Traceback") and errors[0].endswith("RuntimeError: bad chunk\n")
 
     run_game(game, steps(None), ctx, noop)  # a restart tries the failed chunk again
     assert calls[-1] == 2 and later[-1] == 2
@@ -180,6 +185,123 @@ def test_chunk_by_chunk_after_the_whole_game_steps_it_needs(game: int, ctx: Cont
     assert (CHUNK_S, OVERLAP_S) == (30.0, 2.0)
     assert order[:5] == ["court", "0:0-32", "camera0", "1:30-62", "camera1"]
     assert order[-2] == "4:120-150"  # the last chunk stops where the video does
+
+
+def test_astra_is_waited_for_beside_detection(game: int, ctx: Context) -> None:
+    looked = {chunk: threading.Event() for chunk in range(6)}
+
+    def look(c: Context) -> bytes:
+        looked[c.chunk or 0].set()
+        return b""
+
+    def ask(c: Context) -> bytes:
+        # The next chunk is looked at while this one waits for its answer.
+        assert c.chunk == 4 or looked[(c.chunk or 0) + 1].wait(10)
+        return b""
+
+    steps = [
+        Step("detect", 1, (), True, look, lane="detect"),
+        Step("anchors", 1, ("detect",), True, ask, lane="astra"),
+    ]
+    run_game(game, steps, ctx, noop)
+    assert set(states(ctx, "anchors").values()) == {"done"}
+
+
+@pytest.mark.parametrize("problem", [PlanLimit("used up"), SignedOut("sign in")])
+def test_waiting_for_astra_is_not_a_failure(
+    game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch, problem: Exception
+) -> None:
+    monkeypatch.setattr(runner, "SOON", timedelta(seconds=0.05))
+    monkeypatch.setattr(runner, "PLAN_WAIT", timedelta(seconds=0.05))
+    problems = [problem] * 5  # more than the tries a failure gets
+    calls: list[int] = []
+    seen: list[tuple[str | None, list[int]]] = []
+
+    def ask(c: Context) -> bytes:
+        if problems:
+            raise problems.pop()
+        return b""
+
+    def watch(name: str, chunk: int | None, state: str) -> None:
+        if state == "waiting":
+            with Session(ctx.db) as session:
+                row = session.scalars(select(Run).where(Run.state == "waiting")).first()
+                seen.append((row.error if row else None, list(calls)))
+
+    steps = [Step("log", 1, (), True, ask, lane="astra"), step(calls)]
+    run_game(game, steps, ctx, watch)
+    assert seen[0][0] == str(problem)
+    assert set(states(ctx, "log").values()) == {"done"}
+    assert calls == [0, 1, 2, 3, 4]  # the other work went on, once
+
+
+def test_whole_game_steps_run_on_what_is_finished(game: int, ctx: Context) -> None:
+    with Session(ctx.db) as session, session.begin():
+        session.get_one(Game, game).duration_s = 30.0 * 26
+    seen: list[list[int]] = []
+    after: list[list[int]] = []
+
+    def tail(c: Context) -> bytes:
+        seen.append(sorted(c.read_chunks("detect")))
+        return b""
+
+    def last(c: Context) -> bytes:
+        after.append(sorted(c.read_chunks("detect")))
+        return b""
+
+    steps = [step([]), whole("game", ("detect",), tail), whole("end", ("game", "detect"), last)]
+    run_game(game, steps, ctx, noop)
+    assert [len(chunks) for chunks in seen] == [3, 23, 26]
+    assert after == seen  # all of them saw the same chunks
+
+
+def test_a_range_runs_only_its_chunks(game: int, ctx: Context) -> None:
+    calls: list[int] = []
+    seen: list[list[int]] = []
+
+    def tail(c: Context) -> bytes:
+        seen.append(sorted(c.read_chunks("detect")))
+        return b""
+
+    steps = [step(calls), whole("game", ("detect",), tail)]
+    run_game(game, steps, ctx, noop, span=(60.0, 90.0))
+    assert calls == [2] and seen == [[2]]
+    run_game(game, steps, ctx, noop, span=(0.0, 31.0))
+    assert calls == [2, 0, 1] and seen[-1] == [0, 1, 2]  # with what was there before
+    run_game(game, steps, ctx, noop)
+    assert calls == [2, 0, 1, 3, 4]
+
+
+def test_no_chunks_leave_the_events_alone(game: int, ctx: Context) -> None:
+    def save(c: Context) -> bytes:
+        c.save_events([shot(10.0, 7)] if c.read_chunks("detect") else [])
+        return b""
+
+    run_game(game, [step([]), whole("events", ("detect",), save)], ctx, noop)
+
+    def broken(c: Context) -> bytes:
+        raise ValueError("no")
+
+    steps = [Step("detect", 2, (), True, broken), whole("events", ("detect",), save)]
+    run_game(game, steps, ctx, noop)
+    assert events(ctx) == [(10.0, "light", 7, "auto")]
+
+
+def test_rows_a_step_reads_are_part_of_its_input(game: int, ctx: Context) -> None:
+    calls: list[int] = []
+    roster = ["12"]
+
+    def run(c: Context) -> bytes:
+        calls.append(1)
+        return b""
+
+    steps = [Step("game", 1, (), False, run, also=lambda c: roster)]
+    run_game(game, steps, ctx, noop)
+    run_game(game, steps, ctx, noop)
+    assert len(calls) == 1
+    roster.append("13")
+    run_game(game, steps, ctx, noop)
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize(

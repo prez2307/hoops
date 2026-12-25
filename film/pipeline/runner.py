@@ -4,21 +4,33 @@ A result is reused when its input hash matches: the step's name and version, the
 and the hashes of what it needs. A chunked step needs the same chunk of a chunked step; a
 whole-game step needs all of its chunks.
 
+Work goes on in lanes side by side, so that nothing on this computer waits for Astra's answers.
+Whole-game steps that need chunks run on the chunks that are finished: early on, now and then, and
+at the end. That is how the first plays show up while the rest is still being worked on.
+
 A chunk that fails three times is skipped by the chunked steps that need it, whole-game steps run
-on the chunks that exist, and the game finishes. The next run tries it again.
+on the chunks that exist, and the game finishes. The next run tries it again. A used-up plan or a
+missing sign-in is not a failure: what asks Astra waits, and the rest goes on.
 """
 
 import hashlib
 import json
 import math
+import queue
+import threading
 import time
+import traceback
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
 
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
+from film.models.codex import PlanLimit, SignedOut
 from film.pipeline.db import Game, Run, save_events
 from film.pipeline.store import Store
 from film.vision.video import probe
@@ -27,6 +39,13 @@ CHUNK_S = 30.0
 OVERLAP_S = 2.0
 TRIES = 3
 WHOLE = -1  # the "chunk" of a whole-game step
+FIRST_PLAYS, MORE_PLAYS = 3, 20  # finished chunks before whole-game steps run, and run again
+PLAN_WAIT = timedelta(minutes=15)  # when Codex does not say when the plan is back
+SOON = timedelta(minutes=1)  # between looks for a sign-in, and the least wait for the plan
+
+Lane = Literal["local", "detect", "copy", "astra"]
+# How many steps each lane works on at once. Detection cannot share the graphics card with itself.
+LANES: dict[Lane, int] = {"local": 1, "detect": 1, "copy": 1, "astra": 4}
 
 
 @dataclass(frozen=True)
@@ -37,16 +56,18 @@ class Context:
     db: Engine
     game_id: int = 0
     team_id: int = 0
+    video: Path = Path()
     chunk: int | None = None  # None for a whole-game step
     start_s: float = 0.0  # what to process, in video time, overlap included
     end_s: float = 0.0
     own_s: tuple[float, float] = (-math.inf, math.inf)  # events here are this run's to save
     inputs: dict[str, dict[int, str]] = field(default_factory=dict)  # step -> chunk -> key
 
-    def read(self, step: str) -> bytes:
-        """A needed step's result: the whole-game one, or the one for this chunk."""
+    def read(self, step: str, chunk: int | None = None) -> bytes:
+        """A needed step's result: the whole-game one, or the one for this chunk or the given one."""
         keys = self.inputs[step]
-        return self.store.get(keys[WHOLE if WHOLE in keys or self.chunk is None else self.chunk])
+        wanted = self.chunk if chunk is None else chunk
+        return self.store.get(keys[WHOLE if WHOLE in keys or wanted is None else wanted])
 
     def read_chunks(self, step: str) -> dict[int, bytes]:
         """Every chunk of a needed step that exists, for a whole-game step."""
@@ -65,108 +86,253 @@ class Step:
     needs: tuple[str, ...]
     chunked: bool
     run: Callable[[Context], bytes]
+    lane: Lane = "local"
+    # Database rows it reads, as JSON, so that a change to them runs it again.
+    also: Callable[[Context], Any] | None = None
 
 
-Progress = Callable[[str, int | None, str], None]  # step, chunk, done / failed / skipped
+Progress = Callable[[str, int | None, str], None]  # step, chunk, done/failed/skipped/waiting
 
 
-def run_game(game_id: int, steps: list[Step], ctx: Context, on_progress: Progress) -> None:
-    """Steps must be listed after everything they need."""
+def run_game(
+    game_id: int,
+    steps: list[Step],
+    ctx: Context,
+    on_progress: Progress,
+    span: tuple[float, float] | None = None,
+) -> None:
+    """Steps must be listed after everything they need. With a span, in video time, only the
+    chunks that touch it are worked on; whole-game steps also use what other chunks have saved."""
     seen: set[str] = set()
     for step in steps:
         if step.name in seen or not set(step.needs) <= seen:
             raise ValueError(f"Step {step.name!r} is repeated or listed before what it needs")
         seen.add(step.name)
-    _Job(game_id, steps, ctx, on_progress).run(steps)
+    _Job(game_id, steps, ctx, on_progress, span).run()
+
+
+Task = tuple[str, int]  # step and chunk
+
+
+@dataclass
+class _Work:
+    step: Step
+    chunk: int
+    ctx: Context
+    digest: str
+    key: str
 
 
 class _Job:
-    def __init__(self, game_id: int, steps: list[Step], ctx: Context, on_progress: Progress):
+    """Only the thread that calls `run` changes anything here. Steps run in threads of their own
+    and hand their outcome back through `results`."""
+
+    def __init__(
+        self,
+        game_id: int,
+        steps: list[Step],
+        ctx: Context,
+        on_progress: Progress,
+        span: tuple[float, float] | None,
+    ):
         self.on_progress = on_progress
         self.steps = {step.name: step for step in steps}
+        self.late: list[str] = []  # whole-game steps that need chunks, directly or not
+        for step in steps:
+            if any(self.steps[name].chunked or name in self.late for name in step.needs):
+                if not step.chunked:
+                    self.late.append(step.name)
+                elif set(step.needs) & set(self.late):
+                    raise ValueError(f"Step {step.name!r} would need the whole game first")
         with Session(ctx.db) as session, session.begin():
             game = session.get_one(Game, game_id)
+            path = ctx.store.path(game.video)
             if game.start_s is None or game.duration_s is None:
-                video = probe(ctx.store.path(game.video))
+                video = probe(path)
                 game.start_s, game.duration_s = video.start_s, video.duration_s
             self.start_s, self.duration_s = game.start_s, game.duration_s
-            self.ctx = replace(ctx, game_id=game_id, team_id=game.team_id)
+            self.ctx = replace(ctx, game_id=game_id, team_id=game.team_id, video=path)
             self.video = _fingerprint(ctx.store, game.video)
-        self.chunks = math.ceil(self.duration_s / CHUNK_S - 1e-9)
-        self.hashes: dict[tuple[str, int], str] = {}
-        self.results: dict[str, dict[int, str]] = {step.name: {} for step in steps}
+        self.chunks = range(math.ceil(self.duration_s / CHUNK_S - 1e-9))
+        starts = {chunk: self.start_s + chunk * CHUNK_S for chunk in self.chunks}
+        low, high = span or (-math.inf, math.inf)
+        self.wanted = {c for c, start in starts.items() if start < high and start + CHUNK_S > low}
+        self.hashes: dict[Task, str] = {}
+        self.keys: dict[Task, str] = {}  # results that exist
+        # done, failed or skipped, or absent for a chunk outside the span with nothing saved
+        self.state: dict[Task, str] = {}
+        self.finished: list[int] = []  # the chunks whole-game steps are to use
+        self.ready: dict[Task, _Work] = {}
+        self.busy: Counter[Lane] = Counter()
+        self.results: queue.SimpleQueue[tuple[_Work, str | BaseException]] = queue.SimpleQueue()
+        self.hold: datetime | None = None  # until when Astra is left alone
+        self.held: set[Task] = set()
 
-    def run(self, pending: list[Step]) -> None:
-        done: set[str] = set()
-        while pending:
-            now = [s for s in pending if not s.chunked and set(s.needs) <= done]
-            if now:
-                for step in now:
-                    self.one(step, WHOLE)
-            else:
-                # Every chunked step that can go now, taken a chunk at a time so that the
-                # first possessions are finished first.
-                ready = set(done)
-                for step in pending:
-                    if step.chunked and set(step.needs) <= ready:
-                        now.append(step)
-                        ready.add(step.name)
-                for chunk in range(self.chunks):
-                    for step in now:
-                        self.one(step, chunk)
-            done |= {s.name for s in now}
-            pending = [s for s in pending if s.name not in done]
+    def run(self) -> None:
+        chunked = [name for name, step in self.steps.items() if step.chunked]
+        early = [n for n, step in self.steps.items() if not step.chunked and n not in self.late]
+        # A chunk at a time, so that the first possessions are finished first.
+        todo = [(name, WHOLE) for name in early] + [(n, c) for c in self.chunks for n in chunked]
+        shown: list[int] | None = None
+        next_plays = FIRST_PLAYS
+        while True:
+            todo = [task for task in todo if not self.start(task)]
+            working = self.busy.total() > 0
+            if not any((name, WHOLE) in todo for name in self.late) and not any(
+                (name, WHOLE) in self.ready for name in self.late
+            ):
+                finished = [
+                    c
+                    for c in self.chunks
+                    if all(self.state.get((n, c), "absent") != "absent" for n in chunked)
+                ]
+                last = not todo and not working and finished != shown
+                if self.late and (last or len(finished) >= next_plays):
+                    self.finished = shown = finished
+                    next_plays = len(finished) + MORE_PLAYS
+                    for name in self.late:
+                        self.state.pop((name, WHOLE), None)
+                    todo = [(name, WHOLE) for name in self.late] + todo
+                    continue
+            if not todo and not working:
+                return
+            self.wait(todo)
 
-    def one(self, step: Step, chunk: int) -> None:
+    def start(self, task: Task) -> bool:
+        """Settle a task that needs no work, or start it if it can go now. False: not yet."""
+        name, chunk = task
+        step = self.steps[name]
+        if task not in self.ready:
+            for need in step.needs:
+                if self.steps[need].chunked and not step.chunked:
+                    continue  # it uses the chunks that are finished
+                if (need, chunk if self.steps[need].chunked else WHOLE) not in self.state:
+                    return False
+            work = self.look(step, chunk)
+            if work is None:
+                return True
+            self.ready[task] = work
+        if self.hold and (step.lane == "astra" or task in self.held):
+            return False
+        if self.busy[step.lane] >= LANES[step.lane]:
+            return False
+        self.busy[step.lane] += 1
+        # Daemons: a stop must not wait minutes for what is in hand. It is redone.
+        threading.Thread(
+            target=self.work, args=(self.ready[task],), name=f"film-{name}", daemon=True
+        ).start()
+        return True
+
+    def work(self, work: _Work) -> None:
+        outcome: str | BaseException
+        try:
+            outcome = self.attempt(work)
+        except BaseException as problem:  # noqa: BLE001 (handed to the thread that runs the game)
+            outcome = problem
+        self.results.put((work, outcome))
+
+    def wait(self, todo: list[Task]) -> None:
+        """Until something finishes or Astra may be asked again."""
+        timeout = None
+        if self.hold:
+            # Short waits, as a computer that slept does not count the time.
+            left = (self.hold - datetime.now(UTC)).total_seconds()
+            timeout = min(max(left, 0.0), 30.0)
+        try:
+            work, outcome = self.results.get(timeout=timeout)
+        except queue.Empty:
+            if self.hold and datetime.now(UTC) >= self.hold:
+                self.hold = None
+                self.held.clear()
+            return
+        task = work.step.name, work.chunk
+        self.busy[work.step.lane] -= 1
+        if isinstance(outcome, PlanLimit | SignedOut):
+            now = datetime.now(UTC)
+            until = now + (PLAN_WAIT if isinstance(outcome, PlanLimit) else SOON)
+            if isinstance(outcome, PlanLimit) and outcome.retry_at:
+                # Codex names the minute, which may have begun already.
+                until = max(outcome.retry_at, now + SOON)
+            self.hold = max(until, self.hold or until)
+            self.held.add(task)
+            todo.insert(0, task)
+            self.tell(task, "waiting")
+        elif isinstance(outcome, BaseException):
+            raise outcome
+        else:
+            self.settle(work, outcome)
+
+    def settle(self, work: _Work, state: str) -> None:
+        task = work.step.name, work.chunk
+        self.ready.pop(task, None)
+        self.state[task] = state
+        if state == "done":
+            self.keys[task] = work.key
+        else:
+            self.keys.pop(task, None)
+        if state != "absent":
+            self.tell(task, state)
+
+    def tell(self, task: Task, state: str) -> None:
+        name, chunk = task
+        self.on_progress(name, None if chunk == WHOLE else chunk, state)
+
+    def look(self, step: Step, chunk: int) -> _Work | None:
+        """What there is to do, or None when the task is settled already."""
         inputs: dict[str, dict[int, str]] = {}
         hashes: list[list[str | None]] = []
-        blocked = []
         for name in step.needs:
-            results = self.results[name]
-            if not self.steps[name].chunked:
-                wanted = [WHOLE]
-            elif step.chunked:
-                wanted = [chunk]
-            else:
-                wanted = list(range(self.chunks))
-            inputs[name] = {c: results[c] for c in wanted if c in results}
+            wanted = [chunk] if step.chunked and self.steps[name].chunked else [WHOLE]
+            if self.steps[name].chunked and not step.chunked:
+                wanted = list(self.chunks)
+            there = {c for c in wanted if (name, c) in self.keys}
+            if not step.chunked and self.steps[name].chunked:
+                there &= set(self.finished)
+            inputs[name] = {c: self.keys[name, c] for c in wanted if c in there}
             # None for a missing chunk: when it turns up, whole-game steps run again.
-            hashes.append([self.hashes[name, c] if c in results else None for c in wanted])
-            if (step.chunked or not self.steps[name].chunked) and not inputs[name]:
-                blocked.append(name)
+            hashes.append([self.hashes[name, c] if c in there else None for c in wanted])
+        blocked = [name for name in step.needs if not inputs[name]]
 
         parts = [step.name, step.version, self.video, chunk, hashes]
+        if step.also:
+            parts.append(step.also(self.ctx))
         digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
         self.hashes[step.name, chunk] = digest
         number = None if chunk == WHOLE else chunk
         part = "all" if number is None else number
+        # ponytail: the results of earlier whole-game runs stay, about ten a game. Delete them
+        # when disk space matters.
         key = f"games/{self.ctx.game_id}/{step.name}/v{step.version}/{digest}/{part}.bin"
+        work = _Work(step, chunk, self.context(number, inputs), digest, key)
 
-        if blocked:
-            state = "skipped"
-            self.record(step, chunk, digest, state, error=f"needs {', '.join(blocked)}")
-        elif self.saved(step, chunk, digest) and self.ctx.store.exists(key):
-            state = "done"
+        if not blocked and self.saved(step, chunk, digest) and self.ctx.store.exists(key):
+            self.settle(work, "done")
+        elif chunk != WHOLE and chunk not in self.wanted:
+            self.settle(work, "absent")
+        elif blocked:
+            self.record(work, "skipped", error=f"needs {', '.join(blocked)}")
+            self.settle(work, "skipped")
         else:
-            state = self.attempt(step, self.context(number, inputs), chunk, digest, key)
-        if state == "done":
-            self.results[step.name][chunk] = key
-        self.on_progress(step.name, number, state)
+            return work
+        return None
 
-    def attempt(self, step: Step, ctx: Context, chunk: int, digest: str, key: str) -> str:
+    def attempt(self, work: _Work) -> str:
         # Marked first: if the PC stops now, the chunk is left unfinished and is redone.
-        self.record(step, chunk, digest, "running")
+        self.record(work, "running")
         began = time.monotonic()
         error = None
         for _ in range(TRIES):
             try:
-                self.ctx.store.put(key, step.run(ctx))
+                self.ctx.store.put(work.key, work.step.run(work.ctx))
                 error = None
                 break
-            except Exception as problem:  # noqa: BLE001 (any step error; not Ctrl-C)
-                error = f"{type(problem).__name__}: {problem}"
+            except (PlanLimit, SignedOut) as problem:
+                self.record(work, "waiting", error=str(problem))
+                raise
+            except Exception:  # noqa: BLE001 (any step error; not Ctrl-C)
+                error = traceback.format_exc()
         state = "failed" if error else "done"
-        self.record(step, chunk, digest, state, time.monotonic() - began, error)
+        self.record(work, state, time.monotonic() - began, error)
         return state
 
     def context(self, chunk: int | None, inputs: dict[str, dict[int, str]]) -> Context:
@@ -177,7 +343,7 @@ class _Job:
         # The overlap belongs to the next chunk, so nothing is logged twice.
         own = (
             start if chunk > 0 else -math.inf,
-            start + CHUNK_S if chunk < self.chunks - 1 else math.inf,
+            start + CHUNK_S if chunk < len(self.chunks) - 1 else math.inf,
         )
         return replace(
             self.ctx,
@@ -201,14 +367,9 @@ class _Job:
             return run is not None and run.state == "done" and run.input_hash == digest
 
     def record(
-        self,
-        step: Step,
-        chunk: int,
-        digest: str,
-        state: str,
-        seconds: float | None = None,
-        error: str | None = None,
+        self, work: _Work, state: str, seconds: float | None = None, error: str | None = None
     ) -> None:
+        step, chunk = work.step, work.chunk
         with Session(self.ctx.db) as session, session.begin():
             run = self.row(session, step, chunk)
             if run is None:
@@ -219,7 +380,7 @@ class _Job:
                     chunk=chunk,
                 )
                 session.add(run)
-            run.version, run.input_hash, run.state = step.version, digest, state
+            run.version, run.input_hash, run.state = step.version, work.digest, state
             run.seconds, run.error = seconds, error
 
 

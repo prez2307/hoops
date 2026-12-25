@@ -160,9 +160,9 @@ class Run(GameRow):
     chunk: Mapped[int]
     version: Mapped[int]
     input_hash: Mapped[str]
-    state: Mapped[str]  # running, done, failed or skipped
+    state: Mapped[str]  # running, waiting, done, failed or skipped
     seconds: Mapped[float | None]
-    error: Mapped[str | None]
+    error: Mapped[str | None]  # the traceback, or why it waits or was skipped
 
 
 def fix_event(session: Session, event: Event, field: str, value: Any) -> None:
@@ -309,7 +309,8 @@ def _apply_fixes(
 
 def _engine(path: Path, **connect_args: Any) -> Engine:
     url = URL.create("sqlite", database=str(path))
-    return create_engine(url, connect_args=connect_args)
+    # Several steps and the app write at once, and each waits its turn.
+    return create_engine(url, connect_args={"timeout": 30, **connect_args})
 
 
 def _set_pragmas(connection: Any, _record: object) -> None:

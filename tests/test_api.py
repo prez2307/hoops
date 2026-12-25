@@ -168,9 +168,21 @@ def test_progress_is_shown_per_step(world: World) -> None:
         {"step": "prepare", "done": 1, "failed": 0, "total": 1},
         {"step": "detect", "done": 1, "failed": 1, "total": 3},
     ]
-    world.add(run("replay", 0, "done"), run("replay", 1, "skipped"))
+    assert seen()["reason"] is None
+    waiting = run("replay", -1, "waiting")
+    waiting.error = "the ChatGPT plan is used up"
+    world.add(waiting)
+    assert (seen()["state"], seen()["reason"]) == ("working", "the ChatGPT plan is used up")
+
+    def change(step: str) -> None:
+        with Session(world.db) as session, session.begin():
+            rows = select(db.Run).where(db.Run.step == step, db.Run.state != "failed")
+            for row in session.scalars(rows):
+                row.state, row.error = "done", None
+
+    change("replay")  # the first plays are drawn while the rest of the game is still worked on
     assert seen()["state"] == "working"
-    world.add(run("replay", 2, "done"))
+    change("detect")
     assert seen()["state"] == "ready"
 
 
