@@ -190,6 +190,12 @@ def test_untrusted_camera_gives_no_height(shot: Shot) -> None:
     assert all(math.isfinite(p.x + p.y + p.err_ft) and p.z is None and not p.seen for p in pts)
 
 
+def test_a_camera_far_off_gives_no_height(shot: Shot) -> None:
+    drifted = [replace(v, err_ft=20.0) for v in shot.views]
+    pts = fly(shot.pixels, shot.hands, shot.rim, drifted)
+    assert all(p.z is None and not p.seen for p in pts)
+
+
 # --- Choosing the path
 
 
@@ -516,6 +522,21 @@ def test_a_clear_skip_pass_is_sure(seed: int) -> None:
     spots = {1: (13.5, 40.5), 2: (26.5, 7.5)}
     play = Play(3.5, truth, spots, lambda t: 1 if t < 1 else 2, (0.4, 2.7), 0.25, seed=seed)
     assert play.events(play.run()) == [("pass", 1, None, True)]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_perimeter_pass_keeps_its_height_though_its_place_is_unsure(seed: int) -> None:
+    a, b = (27.0, 42.0, 5.0), (31.0, 25.0, 5.0)  # mostly along the camera's line
+    truth = pieces((1.0, still(*a)), (1.6, thrown(a, b, 1.0, 1.6)), (9.0, still(*b)))
+    play = Play(
+        3.5, truth, {1: a[:2], 2: b[:2]}, lambda t: 1 if t < 1 else 2, (0.4, 2.2), 0.25, seed=seed
+    )
+    points = [p for p in play.run() if p.state == "pass"]
+    assert points
+    for p in points:
+        x, y, z = truth(p.t)
+        assert p.z is not None and abs(p.z - z) < 1.5, p
+        assert math.dist((p.x, p.y), (x, y)) < 1.5 * p.err_ft, p
 
 
 def test_a_pass_ends_in_the_other_players_hands() -> None:

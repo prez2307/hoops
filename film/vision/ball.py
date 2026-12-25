@@ -215,12 +215,22 @@ def fly(
                 float(np.interp(t * rate, [s for s, _ in ties], one))
                 for one in zip(*known, strict=True)
             )
-        sure = not lost and None not in ends and err <= UNSURE_FT and arc.off <= MAX_MISS / 2
+        tied = not lost and None not in ends and arc.off <= MAX_MISS / 2
+        sure = tied and err <= UNSURE_FT
+        # Most of the error is along the camera's line, which hardly moves the height.
+        high = math.hypot(math.sqrt(arc.spread(t * rate)[2, 2]), camera) <= UNSURE_FT
         if not sure:
             err = max(err, GUESS_FT)
         out.append(
             BallPoint(
-                t, x, y, max(z, BALL_R) if sure else None, err, "unknown", None, seen and sure
+                t,
+                x,
+                y,
+                max(z, BALL_R) if tied and high else None,
+                err,
+                "unknown",
+                None,
+                seen and sure,
             )
         )
     return out
