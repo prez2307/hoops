@@ -71,6 +71,10 @@ export const waitingFor = (reason: string) =>
     ? 'Waiting: Codex has to be installed and signed in with ChatGPT on this computer. The work then goes on by itself'
     : 'Waiting until the ChatGPT plan can be used again. The work then goes on by itself'
 
+/** The parts of the video where a step failed. */
+export const didNotWork = (parts: Game['failed']) =>
+  `${parts.map(([start, end]) => `${clock(start)} to ${clock(end)}`).join(' and ')} of the video didn't work. It is tried again the next time the app starts`
+
 export const gameName = (game: Game) =>
   game.opponent ? `vs. ${game.opponent}` : game.name.replace(/\.[a-z0-9]{2,4}$/i, '')
 export const plays = (n: number) => (n === 1 ? '1 play' : `${n} plays`)

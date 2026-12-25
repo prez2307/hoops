@@ -169,6 +169,9 @@ def test_progress_is_shown_per_step(world: World) -> None:
         {"step": "detect", "done": 1, "failed": 1, "total": 3},
     ]
     assert seen()["reason"] is None
+    assert seen()["failed"] == [[30.0, 60.0]]
+    world.add(run("track", 0, "done"), run("track", 1, "skipped"), run("track", 2, "failed"))
+    assert seen()["failed"] == [[30.0, 70.0]]
     waiting = run("replay", -1, "waiting")
     waiting.error = "the ChatGPT plan is used up"
     world.add(waiting)

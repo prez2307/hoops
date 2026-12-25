@@ -20,11 +20,13 @@ import numpy as np
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from sqlalchemy import Engine, delete, select, text
 from sqlalchemy.orm import Session
 
 from film import __main__ as command
+from film.api.app import create_app
 from film.models.codex import NoAnswer, PlanLimit, SignedOut
 from film.pipeline import astra, checks, runner, waiting
 from film.pipeline.db import Base, Event, Fix, Game, Run, Team, fix_event, open_db
@@ -613,6 +615,100 @@ def test_a_long_outage_never_shrinks_what_is_shown(game: int, ctx: Context, quic
     assert shown[-1] == [0, 1, 2, 3, 4]
 
 
+def test_a_shown_chunk_that_fails_later_does_not_hold_back_the_rest(
+    game: int, ctx: Context, quick: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "FIRST_PLAYS", 9)  # only when nothing else is left
+    silent, broken = {("anchors", 0), ("log", 3), ("log", 4)}, False
+    shown: list[list[int]] = []
+
+    def request(c: Context) -> bytes:
+        try:
+            return ask(c, lambda: None if (c.step, c.chunk) in silent else b"all")
+        except NoAnswer as why:
+            if c.step == "anchors":
+                raise Partial(b"some", "1 of 6 questions had no answer") from why
+            raise
+
+    def track(c: Context) -> bytes:
+        if broken and c.chunk == 0:
+            raise RuntimeError("bad chunk")
+        return b""
+
+    def tail(c: Context) -> bytes:
+        shown.append(sorted(c.read_chunks("track")))
+        return b""
+
+    steps = [
+        Step("anchors", 1, (), True, request, lane="astra"),
+        Step("log", 1, (), True, request, lane="astra"),
+        Step("track", 1, ("anchors",), True, track),
+        whole("replay", ("track", "log"), tail),
+    ]
+    assert run_game(game, steps, ctx, noop)
+    assert shown == [[0, 1, 2]]
+    broken = True
+    silent.remove(("anchors", 0))
+    silent.remove(("log", 3))
+    assert run_game(game, steps, ctx, noop)  # a question is still open: what is shown stays
+    assert shown == [[0, 1, 2]] and states(ctx, "track")[0] == "failed"
+    silent.clear()
+    finish(game, steps, ctx)
+    assert shown[1:] == [[1, 2, 3, 4]]
+    page = create_app(ctx.store, ctx.db, team_id=1)
+    seen = TestClient(page, base_url="http://127.0.0.1:8000").get(f"/api/games/{game}").json()
+    assert (seen["state"], seen["failed"]) == ("ready", [[0.0, 30.0]])
+    broken = False
+    finish(game, steps, ctx)
+    assert shown[2:] == [[0, 1, 2, 3, 4]]
+
+
+def test_a_stop_right_after_the_replays_does_not_forget_them(game: int, ctx: Context) -> None:
+    shown: list[list[int]] = []
+    stop = True
+
+    def log(c: Context) -> bytes:
+        return ask(c, lambda: None if c.chunk == 0 and not stop else b"")
+
+    def tail(c: Context) -> bytes:
+        shown.append(sorted(c.read_chunks("log")))
+        if stop:
+            raise KeyboardInterrupt
+        return b""
+
+    def steps(version: int) -> list[Step]:
+        log_ = Step("log", version, (), True, log, lane="astra")
+        return [log_, whole("replay", ("log",), tail)]
+
+    with pytest.raises(KeyboardInterrupt):
+        run_game(game, steps(1), ctx, noop)
+    stop = False
+    assert run_game(game, steps(2), ctx, noop)
+    assert all(set(a) <= set(b) for a, b in itertools.pairwise(shown))
+
+
+def test_a_range_that_shows_nothing_new_says_why(game: int, ctx: Context) -> None:
+    told: list[tuple[str, int | None, str]] = []
+    shown: list[int] = []
+
+    def steps(version: int) -> list[Step]:
+        def tail(c: Context) -> bytes:
+            shown.append(len(c.read_chunks("detect")))
+            return b""
+
+        return [step([], version=version), whole("replay", ("detect",), tail)]
+
+    run_game(game, steps(1), ctx, noop)
+    before = len(shown)
+    run_game(game, steps(2), ctx, lambda *a: told.append(a), span=(0.0, 60.0))
+    assert len(shown) == before
+    (line,) = [state for name, _, state in told if name == "replay"]
+    assert "outside this range" in line and "\n" not in line
+    told.clear()
+    run_game(game, steps(2), ctx, lambda *a: told.append(a))
+    assert [state for name, _, state in told if name == "replay"][-1] == "done"
+
+
 class Word(BaseModel):
     text: str
 
@@ -624,6 +720,8 @@ class MoodyAstra:
         self.random, self.lock, self.calm = random.Random(seed), threading.Lock(), False
         self.never: dict[str, bool] = {}  # questions that get no answer before it is calm
         self.answers: Counter[str] = Counter()
+        self.broken: set[int] = set()  # chunks that fail in this pass
+        self.wrong = False  # plays went that had to stay
 
     def ask(self, prompt: str, images: list[Path], schema: type[BaseModel]) -> BaseModel | None:
         about = re.findall(r"<(.+?)>", prompt)
@@ -643,7 +741,7 @@ class MoodyAstra:
         return schema.model_validate({"events": [{"event": i, **facts} for i in range(len(about))]})
 
 
-def moody_steps(shown: list[tuple[set[str], set[str], str]]) -> list[Step]:
+def moody_steps(moody: MoodyAstra, shown: list[tuple[set[str], set[str], str]]) -> list[Step]:
     def words(c: Context, count: int) -> bytes:
         answers = astra.ask(c, [(f"<{c.step} {c.chunk} {i}>", []) for i in range(count)], Word)
         text = json.dumps([answer and answer.text for answer in answers]).encode()
@@ -663,15 +761,29 @@ def moody_steps(shown: list[tuple[set[str], set[str], str]]) -> list[Step]:
 
     def replay(c: Context) -> bytes:
         plays, settled = json.loads(c.read("game")), json.loads(c.read("checks"))
+        lost = shown[-1][0] - set(plays) if shown else set()
+        if lost:  # only what failed, and only when there is nothing left to do
+            with Session(c.db) as session:
+                runs = session.scalars(select(Run).where(Run.game_id == c.game_id)).all()
+            chunks = [run for run in runs if run.chunk >= 0]
+            busy = [run for run in chunks if run.state in ("running", "waiting")]
+            still_open = [run for run in chunks if run.state == "done" and run.error]
+            failed = {str(run.chunk) for run in chunks if run.state == "failed"}
+            moody.wrong |= bool(busy or still_open or lost - failed)
         shown.append((set(plays), set(settled), json.dumps([plays, settled])))
         return b""
+
+    def track(c: Context) -> bytes:
+        if c.chunk in moody.broken:
+            raise RuntimeError("bad chunk")
+        return c.read("anchors")
 
     return [
         Step("plays", 1, (), False, lambda c: words(c, 1), lane="astra"),
         step([], needs=("plays",)),
         Step("anchors", 1, ("detect",), True, lambda c: words(c, 3), lane="astra"),
         Step("log", 1, ("detect",), True, lambda c: words(c, 1), lane="astra"),
-        Step("track", 1, ("anchors",), True, lambda c: c.read("anchors")),
+        Step("track", 1, ("anchors",), True, track),
         whole("game", ("track", "log"), game_),
         Step("checks", 1, ("game",), False, second_looks, lane="astra"),
         whole("replay", ("game", "checks"), replay),
@@ -692,17 +804,22 @@ def test_whatever_astra_does_nothing_shown_is_lost_or_asked_twice(
         moody, shown = MoodyAstra(seed), []
         monkeypatch.setattr(astra.codex, "ask", moody.ask)
         game = add_game(ctx.db, start_s=0.0, duration_s=120.0)
-        steps, now = moody_steps(shown), replace(ctx, gate=waiting.Gate())
+        steps, now = moody_steps(moody, shown), replace(ctx, gate=waiting.Gate())
         for _ in range(passes):
+            moody.broken = {chunk for chunk in range(4) if moody.random.random() < 0.2}
             run_game(game, steps, now, noop)
             if moody.random.random() < 0.3:  # stopped, and started again
                 now = replace(ctx, gate=waiting.Gate())
             time.sleep(moody.random.choice([0, 0.004]))
-        moody.calm = True
+        moody.calm, moody.broken = True, set()
         finish(game, steps, now)
-        assert set(moody.answers.values()) == {1}, seed
+        assert set(moody.answers.values()) == {1} and not moody.wrong, seed
         for before, after in itertools.pairwise(shown):
-            assert before[0] <= after[0] and before[1] <= after[1], seed
+            lost = before[0] - after[0]
+            assert {event.split()[1] for event in before[1] - after[1]} <= lost, seed
+        with Session(ctx.db) as session:
+            failed = select(Run.error).where(Run.game_id == game, Run.state == "failed")
+            assert not session.scalars(failed).all()
         return shown
 
     whole_game = play(-1, 0)[-1]

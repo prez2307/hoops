@@ -57,6 +57,7 @@ class GameSummary(BaseModel):
     date: datetime.date | None
     state: Literal["waiting", "working", "ready"]
     reason: str | None  # what the work is waiting for, such as the ChatGPT plan
+    failed: list[tuple[float, float]]  # the parts of the video where a step failed, in seconds
     steps: list[StepProgress]
     possessions: int
     has_video: bool  # the copy that plays in the browser exists
@@ -159,6 +160,21 @@ def _steps(session: Session, game: db.Game) -> list[StepProgress]:
     return list(steps.values())
 
 
+def _failed(session: Session, game: db.Game) -> list[tuple[float, float]]:
+    bad = db.Run.state.in_(("failed", "skipped"))
+    chunks = select(db.Run.chunk).where(db.Run.game_id == game.id, db.Run.chunk != WHOLE, bad)
+    first = game.start_s or 0.0
+    parts: list[tuple[float, float]] = []
+    for chunk in session.scalars(chunks.distinct().order_by(db.Run.chunk)):
+        start = first + chunk * CHUNK_S
+        end = min(start + CHUNK_S, first + (game.duration_s or 0.0))
+        if parts and abs(parts[-1][1] - start) < 1e-6:
+            parts[-1] = parts[-1][0], end
+        else:
+            parts.append((start, end))
+    return parts
+
+
 def _possession_of(known: int | None, t: float, possessions: list[db.Possession]) -> int | None:
     """An event put back from a fix does not say which possession it is in, so go by time."""
     if known is not None:
@@ -211,6 +227,7 @@ def create_app(
                 .where(db.Run.game_id == game.id, db.Run.state == "waiting")
                 .limit(1)
             ),
+            failed=_failed(session, game),
             steps=steps,
             possessions=len(possessions_of(session, game.id)),
             has_video=store.exists(browser_key(game.id)),

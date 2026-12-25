@@ -216,8 +216,12 @@ class _Job:
             else:
                 go = ran != (finished, settled) and bool(used or not todo)
             go = go and not any(task in todo or task in self.ready for task in late)
-            # Shown plays never disappear: no replays without a result the last ones were made from.
-            if late and go and self.shown <= used:
+            # Shown plays never disappear: no replays without a result the last ones were made from,
+            # unless it is missing because a step failed, and there is nothing left to do.
+            missing = {chunk for _, chunk in self.shown - used}
+            outside = {c for c in missing if "absent" in [self.state.get((n, c)) for n in chunked]}
+            over = not (working or todo or self.left or outside)
+            if late and go and (over or not missing):
                 ran = finished, settled
                 self.finished, self.settled = finished, sorted(self.was_settled.union(settled))
                 next_plays = len(finished) + MORE_PLAYS
@@ -227,11 +231,14 @@ class _Job:
                 todo += late
             elif working:
                 self.wait(todo)
-            elif todo or self.left:
+            else:
+                if go and outside:
+                    why = "not made again: shown parts outside this range are not finished"
+                    self.tell(late[-1], why)
+                if not (todo or self.left):
+                    return None
                 names = (n if c == WHOLE else f"{n} chunk {c}" for n, c in sorted(self.left))
                 return gate.again(f"{NOTHING} to: {', '.join(names)}")
-            else:
-                return None
 
     def done(self, chunked: list[str], gaps: bool) -> tuple[list[int], list[int]]:
         """The finished chunks, and those with the ones that are taken as missing. Without gaps,
@@ -277,6 +284,11 @@ class _Job:
         if self.busy[step.lane] >= LANES[step.lane]:
             return False
         self.busy[step.lane] += 1
+        if self.late and name == self.late[-1]:
+            # First, so that a stop right after the replays are made does not forget them.
+            self.shown, self.was_settled = self.used(self.finished), set(self.settled)
+            shown = {"used": sorted(self.shown), "settled": self.settled}
+            self.ctx.store.put(self.shown_key, json.dumps(shown).encode())
         # Daemons: a stop must not wait minutes for what is in hand. It is redone.
         threading.Thread(target=self.work, args=(work,), name=f"film-{name}", daemon=True).start()
         return True
@@ -331,10 +343,6 @@ class _Job:
             if work.chunk in self.wanted:
                 self.left.add(task)
         self.state[task] = state
-        if state == "done" and self.late and task == (self.late[-1], WHOLE):
-            self.shown, self.was_settled = self.used(self.finished), set(self.settled)
-            shown = {"used": sorted(self.shown), "settled": self.settled}
-            self.ctx.store.put(self.shown_key, json.dumps(shown).encode())
         if state == "done":
             self.keys[task] = work.key
         else:
