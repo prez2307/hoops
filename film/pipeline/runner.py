@@ -198,6 +198,9 @@ class _Job:
         gate, game = self.ctx.gate, self.ctx.game_id
         gate.new_pass()
         chunked = [name for name, step in self.steps.items() if step.chunked]
+        # A chunk is finished without the steps that are only there to be looked at.
+        needed = {need for step in self.steps.values() for need in step.needs}
+        counted = [name for name in chunked if name in needed]
         early = [n for n, step in self.steps.items() if not step.chunked and n not in self.late]
         # A chunk at a time, so that the first possessions are finished first.
         todo = [(name, WHOLE) for name in early] + [(n, c) for c in self.chunks for n in chunked]
@@ -209,7 +212,7 @@ class _Job:
             todo.sort(key=lambda t: (gate.turn((game, t[0], t[1])), order[t]))
             todo = [task for task in todo if not self.start(task)]
             working = self.busy.total() > 0
-            finished, settled = self.done(chunked, gaps=not working)
+            finished, settled = self.done(counted, gaps=not working)
             used = self.used(finished)
             if working:
                 go = len(finished) >= next_plays
@@ -219,7 +222,7 @@ class _Job:
             # Shown plays never disappear: no replays without a result the last ones were made from,
             # unless it is missing because a step failed, and there is nothing left to do.
             missing = {chunk for _, chunk in self.shown - used}
-            outside = {c for c in missing if "absent" in [self.state.get((n, c)) for n in chunked]}
+            outside = {c for c in missing if "absent" in [self.state.get((n, c)) for n in counted]}
             over = not (working or todo or self.left or outside)
             if late and go and (over or not missing):
                 ran = finished, settled

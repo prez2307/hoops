@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { PlayEvent, Replay } from './api'
-import { clock, didNotWork, nameOf, say, shirts, waitingFor } from './words'
+import { clock, didNotWork, nameOf, quickNote, readySoFar, say, shirts, waitingFor } from './words'
 
 const player = (track: number, number: string | null, side: 'home' | 'away') => ({ track, number, side, path: [] })
 const players: Replay['players'] = [player(1, '23', 'home'), player(2, null, 'home'), player(3, '12', 'away'), player(4, '12', 'home')]
@@ -49,4 +49,12 @@ test('what the work waits for', () => {
 test('which minutes failed', () => {
   expect(didNotWork([[90, 150]])).toBe("1:30 to 2:30 of the video didn't work. It is tried again the next time the app starts")
   expect(didNotWork([[0, 30], [3600, 3630]])).toMatch(/^0:00 to 0:30 and 1:00:00 to 1:00:30 of the video/)
+})
+
+test('what a quick view lacks', () => {
+  expect(readySoFar({ possessions: 1, quick: 0 })).toBe('1 possession ready to watch so far')
+  expect(readySoFar({ possessions: 0, quick: 2 })).toBe('0 possessions and 2 quick views ready to watch so far')
+  expect(quickNote(false, 'working')).toMatch(/still being worked out/)
+  expect(quickNote(true, 'working')).toMatch(/finished now/)
+  expect(quickNote(false, 'ready')).toMatch(/couldn't be worked out/)
 })

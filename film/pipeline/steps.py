@@ -26,6 +26,7 @@ from film.models.codex import (
 from film.pipeline import astra
 from film.pipeline.astra import Question, ask, jpeg, shrunk
 from film.pipeline.checks import check_words, checks
+from film.pipeline.quick import quick
 from film.pipeline.replay import browser_key
 from film.pipeline.runner import CHUNK_S, Context, Step
 from film.pipeline.whole import RIMS, Logged, Plays, Span, Tracked, game, replay, roster
@@ -352,6 +353,10 @@ def _track(ctx: Context) -> bytes:
     return pickle.dumps(Tracked(people, who, looks, ball))
 
 
+def _quick(ctx: Context) -> bytes:
+    return quick(ctx, _live(ctx))
+
+
 # The words of the prompts are part of a step's input, so that a change to them reaches the chunks
 # that are finished. Of `plays` a chunk uses its own stretches only: when one sheet changes, the
 # rest of the game is not detected again.
@@ -361,6 +366,8 @@ STEPS: list[Step] = [
     Step("court", 1, ("plays",), False, _court, lane="astra", also=lambda _: prompts.court(0, 0)),
     Step("detect", 2, ("plays",), True, _detect, lane="detect", also=_live, partly=("plays",)),
     Step("camera", 2, ("plays", "court", "detect"), True, _camera, also=_live, partly=("plays",)),
+    # Nothing needs it, so the possessions never wait for it.
+    Step("quick", 1, ("plays", "detect", "camera"), True, _quick, also=_live, partly=("plays",)),
     Step(
         "anchors",
         1,

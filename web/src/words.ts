@@ -52,6 +52,7 @@ const STEPS: Record<string, string> = {
   detect: 'Finding players and the ball',
   court: 'Finding the court',
   camera: 'Following the camera',
+  quick: 'Drawing quick views',
   anchors: 'Checking who is where',
   track: 'Following each player and the ball',
   log: 'Writing down each play',
@@ -78,3 +79,17 @@ export const didNotWork = (parts: Game['failed']) =>
 export const gameName = (game: Game) =>
   game.opponent ? `vs. ${game.opponent}` : game.name.replace(/\.[a-z0-9]{2,4}$/i, '')
 export const plays = (n: number) => (n === 1 ? '1 play' : `${n} plays`)
+
+export function readySoFar(game: Pick<Game, 'possessions' | 'quick'>): string {
+  const ready = game.possessions === 1 ? '1 possession' : `${game.possessions} possessions`
+  const quick = game.quick === 1 ? '1 quick view' : `${game.quick} quick views`
+  return `${game.quick ? `${ready} and ${quick}` : ready} ready to watch so far`
+}
+
+/** Under a quick view, in place of what happened. `finished`: its possession has come meanwhile. */
+export const quickNote = (finished: boolean, state: Game['state']) =>
+  finished
+    ? 'Quick view. This part is finished now: choose it below to see names, passes and shots.'
+    : state === 'ready'
+      ? "Quick view. Names, passes and shots couldn't be worked out for this part."
+      : 'Quick view. Names, passes and shots are still being worked out.'

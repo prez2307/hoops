@@ -66,8 +66,28 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Possessions */
+        /**
+         * Possessions
+         * @description The finished ones, and quick drawings where there is none yet, in time order.
+         */
         get: operations["possessions_api_games__game_id__possessions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/games/{game_id}/quick/{quick_id}/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Quick Replay */
+        get: operations["quick_replay_api_games__game_id__quick__quick_id__replay_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -208,6 +228,8 @@ export interface components {
             steps: components["schemas"]["StepProgress"][];
             /** Possessions */
             possessions: number;
+            /** Quick */
+            quick: number;
             /** Has Video */
             has_video: boolean;
             /** To Check */
@@ -241,6 +263,8 @@ export interface components {
             steps: components["schemas"]["StepProgress"][];
             /** Possessions */
             possessions: number;
+            /** Quick */
+            quick: number;
             /** Has Video */
             has_video: boolean;
             /** To Check */
@@ -263,6 +287,11 @@ export interface components {
             offense: ("home" | "away" | "ref" | "other") | null;
             /** Result */
             result: string | null;
+            /**
+             * Quick
+             * @default false
+             */
+            quick: boolean;
         };
         /** Replay */
         Replay: {
@@ -516,6 +545,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PossessionSummary"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    quick_replay_api_games__game_id__quick__quick_id__replay_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+                quick_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Replay"];
                 };
             };
             /** @description Validation Error */

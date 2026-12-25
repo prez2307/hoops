@@ -1,11 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
-import { useApi, videoUrl, type Game, type Possession, type Replay as Play } from '../api'
+import { replayPath, useApi, videoUrl, type Game, type Possession, type Replay as Play } from '../api'
 import { at, ballAt, playerAt, useFilm } from '../clock'
 import {
   BLUE, GUESS, HEIGHT, INK, ORANGE, RED, WIDTH,
   attacksLeft, colour, flat, floor, holds, hoops, project, roleOf, routes, viewOf, type CameraName,
 } from '../court'
-import { clock, nameOf, say, shirts, upper } from '../words'
+import { clock, nameOf, quickNote, say, shirts, upper } from '../words'
 
 const YELLOW = '#ffd23e'
 const CAMERAS: [CameraName, string][] = [
@@ -201,10 +201,13 @@ const Key = memo(function Key({ offense }: { offense: Play['offense'] }) {
 
 type End = 'both' | 'home' | 'away'
 
+/** What the address calls it. Quick views count on their own. */
+const named = (p: Possession) => (p.quick ? `q${p.id}` : String(p.id))
+
 /** Every possession of the game. Kept out of the drawing of each frame: there can be 200 of them. */
 const Strip = memo(function Strip({ all, chosen, end, onOpen }: {
   all: Possession[]
-  chosen: number
+  chosen: string
   end: End
   onOpen: (possession: Possession) => void
 }) {
@@ -216,12 +219,13 @@ const Strip = memo(function Strip({ all, chosen, end, onOpen }: {
     <div className="strip" ref={strip}>
       {all.map((p, i) => (
         <button
-          key={p.id} aria-pressed={p.id === chosen} className={end !== 'both' && p.offense !== end ? 'dim' : undefined}
+          key={named(p)} aria-pressed={named(p) === chosen} className={[p.quick && 'quick', end !== 'both' && p.offense !== end && 'dim'].filter(Boolean).join(' ') || undefined}
           style={{ flex: `${Math.max(1, p.end - p.start)} 0 0`, '--c': p.offense === 'away' ? BLUE : p.offense === 'home' ? RED : '#566074' } as React.CSSProperties}
-          aria-label={`Possession at ${clock(p.start)}, ${roleOf('home', p.offense) === 'unknown' ? "not sure who's on offense" : `${shirts(p.offense)} on offense`}`}
+          aria-label={p.quick ? `Quick view at ${clock(p.start)}` : `Possession at ${clock(p.start)}, ${roleOf('home', p.offense) === 'unknown' ? "not sure who's on offense" : `${shirts(p.offense)} on offense`}`}
           onClick={() => onOpen(p)}
         >
-          <span className="num">{i % 3 === 0 || p.id === chosen ? clock(p.start) : ''}</span>
+          <span className="num">{i % 3 === 0 || p.quick || named(p) === chosen ? clock(p.start) : ''}</span>
+          {p.quick && ' Quick view'}
         </button>
       ))}
     </div>
@@ -241,7 +245,7 @@ function unsureNow(play: Play, t: number): string {
   return parts.length ? `Not sure right now: ${parts.join(', and ')}.` : ''
 }
 
-function followed(play: Play, track: number): string {
+function followed(play: Play, track: number, quick: boolean): string {
   const player = play.players.find((p) => p.track === track)!
   let feet = 0
   const { path } = player
@@ -250,22 +254,31 @@ function followed(play: Play, track: number): string {
     const [a, b] = [at(path, t), at(path, Math.min(t + 0.25, last))]
     feet += Math.hypot(b[0] - a[0], b[1] - a[1])
   }
+  const far = `${upper(shirts(player.side))}, ${player.number === null ? 'number not readable yet' : `#${player.number}`}: moved about ${Math.round(feet)} feet`
+  if (quick) return `${far}.` // it does not know who has the ball
   const had = holds(play.ball, track).reduce((sum, [from, to]) => sum + to - from, 0)
-  const who = player.number === null ? 'number not readable yet' : `#${player.number}`
-  return `${upper(shirts(player.side))}, ${who}: moved about ${Math.round(feet)} feet, had the ball for ${had.toFixed(1)} seconds.`
+  return `${far}, had the ball for ${had.toFixed(1)} seconds.`
 }
 
-export function Replay({ game, wanted }: { game: Game; wanted: number | null }) {
+export function Replay({ game, wanted }: { game: Game; wanted: string | null }) {
   // Asked for again while the game is being worked on: possessions appear as they finish.
   const list = useApi<Possession[]>(`/api/games/${game.id}/possessions`, () => game.state !== 'ready')
+  // Once more when it is ready: the last possessions came after the list was last asked for.
+  const { reload } = list
+  useEffect(reload, [reload, game.state])
+  // A quick view stays while it is watched, though its finished possession has taken its place in
+  // the list: the video must not jump by itself.
+  const watched = useRef<{ wanted: string | null; now?: Possession }>({ wanted })
   if (!list.data) return <p className="soft">{list.error ?? 'Loading'}</p>
-  const now = list.data.find((p) => p.id === wanted) ?? list.data[0]
+  const before = watched.current.wanted === wanted ? watched.current.now : undefined
+  const now = before?.quick ? before : (list.data.find((p) => named(p) === wanted) ?? list.data[0])
+  watched.current = { wanted, now }
   if (!now) return <p className="soft">No possessions are ready yet. They appear here as they finish.</p>
   return <Room game={game} all={list.data} now={now} />
 }
 
 function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possession }) {
-  const { data: play, error } = useApi<Play>(`/api/possessions/${now.id}/replay`)
+  const { data: play, error } = useApi<Play>(replayPath(game.id, now))
   const [camera, setCamera] = useState<CameraName>('video')
   const [turns, setTurns] = useState(0) // a new number puts a dragged court back
   const [chosen, setChosen] = useState<number | null>(null)
@@ -274,16 +287,16 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
   const [keep, setKeep] = useState(false)
 
   const film = useFilm(now.start, now.end, () => {
-    const next = keep && all.slice(all.indexOf(now) + 1).find((p) => end === 'both' || p.offense === end)
+    const next = keep && all.find((p) => p.start >= now.end - 0.01 && p !== now && (end === 'both' || p.offense === end))
     if (next) open(next)
     else film.pause()
   })
   const { t, seek } = film
-  const open = (p: Possession) => location.replace(`#/replay/${game.id}/${p.id}`)
+  const open = (p: Possession) => location.replace(`#/replay/${game.id}/${named(p)}`)
   const { video } = film
   const choose = useCallback((p: Possession) => {
     video.current?.pause()
-    location.replace(`#/replay/${game.id}/${p.id}`)
+    location.replace(`#/replay/${game.id}/${named(p)}`)
   }, [video, game.id])
 
   // The video goes wherever the chosen possession is, unless it is just running on into it.
@@ -294,17 +307,19 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
     const inside = shown.current >= now.start && shown.current < now.start + 0.25
     if (!inside || film.video.current?.paused) seek(now.start)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [now.id])
+  }, [named(now)])
 
   const here = t >= now.start - 0.05 && t <= now.end + 0.25
   const follow = play?.players.some((p) => p.track === chosen) ? chosen : null
   const steps = [
-    { t: now.start, text: 'Start of the possession', unsure: false },
+    { t: now.start, text: now.quick ? 'Start of this part' : 'Start of the possession', unsure: false },
     ...(play?.events ?? []).map((e) => ({ t: e.t, text: say(e, play!.players), unsure: e.status === 'needs_review' })),
   ]
   const moment = film.aim ?? t
   const current = steps.findLastIndex((s) => s.t <= moment + 0.04) // a frame's worth of slack
   const seconds = Math.max(0, Math.min(now.end, moment) - now.start)
+  // Taken over, in full or up to a later start.
+  const finished = now.quick && !all.some((p) => p.quick && p.id === now.id && p.start === now.start)
   const noMap = play && play.players.length === 0
 
   return (
@@ -359,8 +374,9 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
           </li>
         ))}
       </ol>
+      {now.quick && <p className="soft">{quickNote(finished, game.state)}</p>}
       <div className="info">
-        <p className="soft">{play && follow !== null ? followed(play, follow) : 'Click a player to follow only them. Drag the court to turn it.'}</p>
+        <p className="soft">{play && follow !== null ? followed(play, follow, now.quick) : 'Click a player to follow only them. Drag the court to turn it.'}</p>
         <p className="unsure">{play && here && unsureNow(play, t)}</p>
       </div>
       <div className="poss">
@@ -374,7 +390,7 @@ function Room({ game, all, now }: { game: Game; all: Possession[]; now: Possessi
           <label style={{ marginLeft: 'auto' }}><input type="checkbox" checked={tags} onChange={(e) => setTags(e.target.checked)} /> Numbers on the video</label>
           <label><input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> Keep playing</label>
         </div>
-        <Strip all={all} chosen={now.id} end={end} onOpen={choose} />
+        <Strip all={all} chosen={named(now)} end={end} onOpen={choose} />
       </div>
     </>
   )

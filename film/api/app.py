@@ -26,6 +26,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from film.domain.types import EventResult, Side
 from film.pipeline import db
+from film.pipeline.quick import Quick, quick_key, quick_views
 from film.pipeline.replay import FixedType, Replay, ReplayEvent, browser_key, replay_key
 from film.pipeline.runner import CHUNK_S, WHOLE
 from film.pipeline.store import LocalStore, Store
@@ -60,6 +61,7 @@ class GameSummary(BaseModel):
     failed: list[tuple[float, float]]  # the parts of the video where a step failed, in seconds
     steps: list[StepProgress]
     possessions: int
+    quick: int  # drawings to watch until the possessions there are finished
     has_video: bool  # the copy that plays in the browser exists
     to_check: int
 
@@ -80,6 +82,8 @@ class PossessionSummary(BaseModel):
     end: float
     offense: Side | None
     result: str | None
+    # A first drawing, without names, passes and shots. Its id is one of the game's quick drawings.
+    quick: bool = False
 
 
 class EventFix(BaseModel):
@@ -146,8 +150,12 @@ def _is_video(path: Path) -> bool:
         return False
 
 
+def _chunks(game: db.Game) -> int:
+    return math.ceil((game.duration_s or 0) / CHUNK_S - 1e-9)
+
+
 def _steps(session: Session, game: db.Game) -> list[StepProgress]:
-    chunks = math.ceil((game.duration_s or 0) / CHUNK_S - 1e-9)
+    chunks = _chunks(game)
     steps: dict[str, StepProgress] = {}
     runs = select(db.Run).where(db.Run.game_id == game.id).order_by(db.Run.id)
     for run in session.scalars(runs):
@@ -209,8 +217,12 @@ def create_app(
         rows = select(db.Possession).where(db.Possession.game_id == game_id)
         return list(session.scalars(rows.order_by(db.Possession.start, db.Possession.id)))
 
+    def quick_of(game: db.Game, plays: list[db.Possession]) -> list[Quick]:
+        return quick_views(store, game.id, _chunks(game), plays)
+
     def summary(session: Session, game: db.Game) -> GameSummary:
         steps = _steps(session, game)
+        plays = possessions_of(session, game.id)
         # The last step also runs early, on the part of the game that is finished.
         finished = any(s.step == LAST_STEP for s in steps) and all(
             s.done + s.failed >= s.total for s in steps
@@ -229,7 +241,8 @@ def create_app(
             ),
             failed=_failed(session, game),
             steps=steps,
-            possessions=len(possessions_of(session, game.id)),
+            possessions=len(plays),
+            quick=len(quick_of(game, plays)),
             has_video=store.exists(browser_key(game.id)),
             to_check=session.scalar(
                 select(func.count()).where(
@@ -337,10 +350,27 @@ def create_app(
 
     @app.get("/api/games/{game_id}/possessions")
     def possessions(game_id: int) -> list[PossessionSummary]:
+        """The finished ones, and quick drawings where there is none yet, in time order."""
+        with Session(engine) as session:
+            game = one(session, db.Game, game_id)
+            rows = possessions_of(session, game_id)
+            finished = [PossessionSummary.model_validate(p) for p in rows]
+            first = [
+                PossessionSummary(
+                    id=q.id, start=q.start, end=q.end, offense=None, result=None, quick=True
+                )
+                for q in quick_of(game, rows)
+            ]
+            return sorted(finished + first, key=lambda p: p.start)
+
+    @app.get("/api/games/{game_id}/quick/{quick_id}/replay")
+    def quick_replay(game_id: int, quick_id: int) -> Replay:
         with Session(engine) as session:
             one(session, db.Game, game_id)
-            rows = possessions_of(session, game_id)
-            return [PossessionSummary.model_validate(p) for p in rows]
+        key = quick_key(game_id, quick_id)
+        if not store.exists(key):
+            raise HTTPException(404, "Not found.")
+        return Replay.model_validate_json(store.get(key))
 
     @app.get("/api/possessions/{possession_id}/replay")
     def replay(possession_id: int) -> Replay:

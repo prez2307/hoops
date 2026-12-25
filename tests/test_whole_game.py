@@ -23,6 +23,7 @@ from film import __main__ as command
 from film.api.app import create_app
 from film.models import codex, prompts
 from film.pipeline import astra, checks, db, runner, steps, waiting, whole
+from film.pipeline import quick as pipeline_quick
 from film.pipeline.replay import Replay, browser_key, replay_key
 from film.pipeline.runner import Context, run_game
 from film.pipeline.store import LocalStore
@@ -437,6 +438,60 @@ def test_a_stop_loses_only_the_chunk_in_hand(world: World) -> None:
     assert max(first) == pytest.approx(32.9) and min(again) == 30.0
     assert not asked_twice(world.astra)
     assert len(world.replays()) == 2
+
+
+def test_quick_drawings_until_the_plays_are_finished(world: World) -> None:
+    client = TestClient(
+        create_app(world.store, world.db, world.team), base_url="http://127.0.0.1:8000"
+    )
+
+    def listed() -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = client.get(f"/api/games/{world.game}/possessions").json()
+        return found
+
+    world.astra.silent = {"Anchors", "PlayLog"}
+    assert world.run()  # nothing but the first step is answered
+    assert world.ids() == []
+    quick = listed()
+    assert [(q["quick"], q["start"], round(q["end"], 3)) for q in quick] == [
+        (True, 0, 30),
+        (True, 30, 60),
+        (True, 60, 70),
+    ]
+    assert (world.page()["quick"], world.page()["possessions"]) == (3, 0)
+    for q in quick:
+        url = f"/api/games/{world.game}/quick/{q['id']}/replay"
+        play = Replay.model_validate(client.get(url).json())
+        assert (play.start, play.end, play.offense, play.events) == (q["start"], q["end"], None, [])
+        assert play.ball and all((b[4], b[5]) == ("unknown", None) for b in play.ball)
+        assert len(play.players) == 10
+        for player in play.players:
+            assert player.number is None
+            t, x, y, *_ = player.path[len(player.path) // 2]
+            who = min(made.SPOTS, key=lambda n: math.dist((x, y), made.feet(n, t)))
+            assert math.dist((x, y), made.feet(who, t)) < 1.5
+            assert player.side == ("home" if who < "20" else "away")
+
+    world.astra.silent = set()
+    world.run()
+    assert [(p["quick"], p["id"]) for p in listed()] == [(False, i) for i in world.ids()]
+    assert [p["offense"] for p in listed()] == ["home", "away", "home", "away", "home"]
+    assert world.page()["quick"] == 0
+
+
+def test_a_finished_game_is_not_drawn_quickly(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One that was finished before there were quick drawings."""
+    world.astra.dead = [(24.0, 70.0)]
+    every = steps.STEPS
+    monkeypatch.setattr(steps, "STEPS", [step for step in every if step.name != "quick"])
+    world.run()
+    monkeypatch.setattr(steps, "STEPS", every)
+    monkeypatch.setattr(pipeline_quick, "follow_people", None)  # it would fail
+    world.run()
+    assert {run.state for run in world.runs().values()} == {"done"}
+    assert ("quick", 0) in world.runs()
 
 
 def test_half_time_costs_nothing(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

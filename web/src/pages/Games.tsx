@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { sendGame, type Game } from '../api'
-import { didNotWork, gameName, plays, stepName, waitingFor } from '../words'
+import { didNotWork, gameName, plays, readySoFar, stepName, waitingFor } from '../words'
 
 type Upload = { id: number; name: string; size: number; received: number; stalled: boolean; error?: string }
 
@@ -52,11 +52,10 @@ export function useUploads(onAdded: () => void) {
 
 function status(game: Game): string {
   if (game.state === 'waiting') return 'Added. Work on it starts by itself'
-  const ready = game.possessions === 1 ? '1 possession' : `${game.possessions} possessions`
-  if (game.state === 'ready') return `Ready, ${ready}`
+  if (game.state === 'ready') return `Ready, ${game.possessions === 1 ? '1 possession' : `${game.possessions} possessions`}`
   const now = game.steps.findLast((s) => s.done + s.failed < s.total)
   const part = now && now.total > 1 ? `, part ${now.done + now.failed + 1} of ${now.total}` : ''
-  return `${now ? stepName(now.step) + part : 'Working on it'}. ${ready} ready to watch so far`
+  return `${now ? stepName(now.step) + part : 'Working on it'}. ${readySoFar(game)}`
 }
 
 export function Games({ games, error, uploads }: { games?: Game[]; error?: string; uploads: ReturnType<typeof useUploads> }) {
@@ -112,7 +111,7 @@ export function Games({ games, error, uploads }: { games?: Game[]; error?: strin
               </div>
               <div className="acts">
                 {game.to_check > 0 && <a className="link" href={`#/review/${game.id}`}>Check {plays(game.to_check)}</a>}
-                {game.possessions > 0 && <a className="btn main" href={`#/replay/${game.id}`}>Watch the replay</a>}
+                {game.possessions + game.quick > 0 && <a className="btn main" href={`#/replay/${game.id}`}>Watch the replay</a>}
               </div>
               {game.steps.length > 0 && game.state !== 'ready' && (
                 <details>

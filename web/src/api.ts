@@ -28,6 +28,9 @@ export class Refused extends Error {
 
 export const videoUrl = (game: number) => `/api/games/${game}/video`
 
+export const replayPath = (game: number, play: Possession) =>
+  play.quick ? `/api/games/${game}/quick/${play.id}/replay` : `/api/possessions/${play.id}/replay`
+
 export const saveFix = (event: number, fix: Fix) =>
   fetch(`/api/events/${event}`, {
     method: 'PUT',

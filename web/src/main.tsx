@@ -7,7 +7,7 @@ import { Review } from './pages/Review'
 import './style.css'
 import { gameName } from './words'
 
-// Pages are #/games, #/replay/<game>/<possession> and #/review/<game>.
+// Pages are #/games, #/replay/<game>/<possession, or q and a quick view> and #/review/<game>.
 const onHash = (changed: () => void) => {
   addEventListener('hashchange', changed)
   return () => removeEventListener('hashchange', changed)
@@ -19,9 +19,9 @@ function App() {
   const uploads = useUploads(games.reload)
   const [, asked, gameId, possessionId] = hash.split('/')
   const list = games.data ?? []
-  const game = list.find((g) => g.id === Number(gameId)) ?? list.find((g) => g.possessions > 0) ?? list[0]
+  const game = list.find((g) => g.id === Number(gameId)) ?? list.find((g) => g.possessions + g.quick > 0) ?? list[0]
   // Replay opens first, once there is something to replay.
-  const page = asked === 'games' || asked === 'replay' || asked === 'review' ? asked : game?.possessions ? 'replay' : 'games'
+  const page = asked === 'games' || asked === 'replay' || asked === 'review' ? asked : game && game.possessions + game.quick > 0 ? 'replay' : 'games'
   const tab = (name: string, href: string, label: string) => (
     <a href={href} aria-current={page === name ? 'page' : undefined}>{label}</a>
   )
@@ -45,7 +45,7 @@ function App() {
             {games.data && <a className="link" href="#/games">Add a game</a>}
           </p>
         ) : page === 'replay' ? (
-          <Replay key={game.id} game={game} wanted={Number(possessionId) || null} />
+          <Replay key={game.id} game={game} wanted={possessionId || null} />
         ) : (
           <Review key={game.id} game={game} onSaved={games.reload} />
         )}

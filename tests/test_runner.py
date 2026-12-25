@@ -890,6 +890,25 @@ def test_a_range_runs_only_its_chunks(game: int, ctx: Context) -> None:
     assert calls == [2, 0, 1, 3, 4]
 
 
+def test_a_step_nobody_needs_holds_nothing_back(game: int, ctx: Context) -> None:
+    seen: list[list[int]] = []
+
+    def steps(version: int) -> list[Step]:
+        def tail(c: Context) -> bytes:
+            seen.append(sorted(c.read_chunks("detect")))
+            return b""
+
+        return [step([]), Step("game", version, ("detect",), False, tail)]
+
+    run_game(game, steps(1), ctx, noop)
+    seen.clear()
+    # Added later, and run on the first chunk only: the others are as finished as before.
+    extra = step([], name="quick", needs=("detect",))
+    run_game(game, [*steps(2), extra], ctx, noop, span=(0.0, 30.0))
+    assert seen == [[0, 1, 2, 3, 4]]
+    assert states(ctx, "quick") == {0: "done"}
+
+
 def test_no_chunks_leave_the_events_alone(game: int, ctx: Context) -> None:
     def save(c: Context) -> bytes:
         c.save_events([shot(10.0, 7)] if c.read_chunks("detect") else [])

@@ -18,6 +18,7 @@ from film.api import app as api
 from film.domain.possessions import possessions
 from film.domain.types import Possession
 from film.pipeline import db
+from film.pipeline.quick import quick_key
 from film.pipeline.replay import browser_key, replay_key, to_replay
 from film.pipeline.store import LocalStore
 from tests.play import load
@@ -266,7 +267,10 @@ def play(world: World, team: int | None = None) -> tuple[int, int, int]:
 def test_replay_has_everyone_the_ball_and_the_events(world: World) -> None:
     game, possession, shot = play(world)
     listed = world.client.get(f"/api/games/{game}/possessions").json()
-    assert listed == [{"id": possession, "start": 0, "end": 5, "offense": "home", "result": "make"}]
+    assert listed == [
+        {"id": possession, "start": 0, "end": 5, "offense": "home", "result": "make"}
+        | {"quick": False}
+    ]
     replay = world.client.get(f"/api/possessions/{possession}/replay").json()
     assert (replay["start"], replay["end"], replay["offense"]) == (0, 5, "home")
     assert replay["size"] == list(SIZE)
@@ -325,6 +329,32 @@ def test_a_replay_that_is_not_drawn_yet_says_so(world: World) -> None:
     [possession] = world.add(db.Possession(team_id=world.team, game_id=game, start=0, end=5))
     answer = world.client.get(f"/api/possessions/{possession}/replay")
     assert (answer.status_code, "ready yet" in answer.json()["detail"]) == (404, True)
+
+
+def test_a_quick_drawing_is_listed_only_where_nothing_is_finished(world: World) -> None:
+    game = world.game(duration_s=70.0)
+    world.store.put(f"games/{game}/quick/chunk-0.json", b"[[0, 0.0, 30.0]]")
+    world.store.put(f"games/{game}/quick/chunk-1.json", b"[[100, 30.0, 60.0]]")
+
+    def listed() -> list[tuple[Any, ...]]:
+        rows = world.client.get(f"/api/games/{game}/possessions").json()
+        quick = sum(row["quick"] for row in rows)
+        assert world.client.get(f"/api/games/{game}").json()["quick"] == quick
+        return [(row["quick"], row["start"], row["end"]) for row in rows]
+
+    def finish(start: float, end: float) -> None:
+        world.add(db.Possession(team_id=world.team, game_id=game, start=start, end=end))
+
+    assert listed() == [(True, 0, 30), (True, 30, 60)]
+    finish(0, 12)
+    finish(12, 25)
+    done = [(False, 0, 12), (False, 12, 25)]
+    assert listed() == [*done, (True, 25, 30), (True, 30, 60)]
+    finish(25, 44.6)
+    done.append((False, 25, 44.6))
+    assert listed() == [*done, (True, 44.6, 60)]
+    finish(44.6, 59.8)  # what is left is too short to watch
+    assert listed() == [*done, (False, 44.6, 59.8)]
 
 
 def test_a_fix_saves_the_old_and_the_new_value(world: World) -> None:
@@ -425,10 +455,13 @@ def test_a_bad_fix_changes_nothing(world: World, body: str) -> None:
 def test_another_teams_game_is_not_found(world: World) -> None:
     game, possession, shot = play(world, team=world.team + 1)
     world.store.put(browser_key(game), b"theirs")
+    drawing = world.store.get(replay_key(game, possession))
+    world.store.put(quick_key(game, 0), drawing)
     for path in [
         f"games/{game}",
         f"games/{game}/video",
         f"games/{game}/possessions",
+        f"games/{game}/quick/0/replay",
         f"possessions/{possession}/replay",
     ]:
         assert world.client.get(f"/api/{path}").status_code == 404, path

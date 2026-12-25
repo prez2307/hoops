@@ -73,6 +73,7 @@ summary{cursor:pointer;color:var(--soft);width:max-content}
 .strip{display:flex;gap:3px;height:52px;padding:5px;margin:0 -5px;overflow-x:auto}
 .strip button{height:32px;border-radius:4px;background:color-mix(in srgb,var(--c) 32%,#fff);font-size:12.5px;min-width:46px;white-space:nowrap}
 .strip button.dim{background:color-mix(in srgb,var(--c) 9%,#fff);color:var(--soft)}
+.strip button.quick{background:#fff;border:1px dashed var(--edge);min-width:max-content;padding:0 8px;color:var(--soft)}
 .strip button[aria-pressed=true]{background:var(--c);color:#fff;outline:3px solid var(--ink);outline-offset:1px}
 .strip button[aria-pressed=true]:focus-visible{outline-color:#2f7de1}
 /* review */
