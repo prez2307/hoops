@@ -36,8 +36,10 @@ Each name starts with left_ or right_, for the basket it belongs to. "far" is th
 the camera and "near" the side of the camera.
 {_MARKS}
 - half_far, half_near (without left_ or right_): where the half-court line meets each sideline
-Always give the rim, the backboard's corners and at least four floor points that are far apart
-from each other, whenever they are in the picture: the camera cannot be placed without them.
+Look for these first, and give every one that is in the picture: the rim, all four corners of the
+backboard, all four corners of the lane (lane_far, lane_near, ft_far, ft_near), and any corner of the
+court (corner_far, corner_near). The rim and the backboard matter most: without them the camera
+cannot be proven, whatever the floor shows.
 Use the lines of the high school basketball court only. Many floors also carry volleyball lines,
 other three-point lines or a wider lane: the high school lane is 12 feet wide and the free-throw
 line is 19 feet from the baseline.
@@ -97,25 +99,42 @@ _WHO = {
 
 
 def check(kind: str, question: str, frame: int, rim: bool) -> str:
-    """The answer settles one event that the code and the play log left in doubt."""
+    """One event that the code and the play log left in doubt; the answer settles it."""
     shot = (
-        "made says whether the ball went down through the ring, and value is 1 for a free throw,"
-        " 2 or 3 otherwise. Look at where his feet were when he jumped. Give null for what the"
-        " frames do not show."
+        "made says whether the ball went down through the ring. value is 1 for a free throw, 2 or 3"
+        " otherwise: look at where his feet were when he jumped. Give null for what the frames do"
+        " not show."
         if kind == "shot"
         else "made and value are null."
     )
     close = (
-        "The second picture shows the ring close up, frame after frame, to tell a make from a miss."
+        "\nIts second picture shows the ring close up, frame after frame, to tell a make from a"
+        " miss. A ball that drops in front of the ring or behind it is a miss."
         if rim
         else ""
     )
+    return f"""\
+We think there was a {kind} at about frame {frame} of its first picture. {question}{close}
+{_WHO[kind]}
+{shot}"""
+
+
+def checks(events: list[tuple[str, int]]) -> str:
+    """Several such events in one request: what `check` says of each, and how many pictures it has.
+    They are kept apart, as an answer about one must not lean on another."""
+    parts, first = [], 0
+    for i, (words, count) in enumerate(events):
+        which = f"picture {first}" if count == 1 else f"pictures {first} and {first + 1}"
+        parts.append(f"Event {i}, {which}:\n{words}")
+        first += count
     return f"""{FIELD}
-The first picture is a sheet of frames around one moment, in time order,
-each under its number. A letter is drawn at the feet of each player, the same letter in every frame. {close}
-We think there was a {kind} at about frame {frame} of the first picture. {question}
-Answer with the letters. {_WHO[kind]}
-{shot}
-Set sure to true only if the frames show it clearly. If there was no {kind}, or you cannot tell who
+We need a second look at {len(events)} separate events of one game. Each has its own pictures, which
+are numbered from 0 in the order given. An event's first picture is a sheet of frames around one
+moment, in time order, each under its number. A letter is drawn at the feet of each player, the same
+letter in all the frames of that sheet. The letters of one event mean nothing in another.
+Answer for every event, by its number, with those letters. Judge each from its own pictures only.
+Set sure to true only if the frames show it clearly. If it did not happen, or you cannot tell who
 it was, set sure to false.
+
+{chr(10).join(parts)}
 """

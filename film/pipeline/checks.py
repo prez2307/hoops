@@ -10,10 +10,11 @@ import cv2
 import numpy as np
 
 from film.domain.checks import ShotAnswer, apply_check, doubtful
-from film.domain.types import BallPoint, Event, Position, Track
+from film.domain.types import Event, Position, Track
 from film.models import prompts
-from film.models.codex import ShotCheck, sheet
-from film.pipeline.astra import Question, ask_all, jpeg, shrunk
+from film.models.codex import Checks, ShotCheck, sheet
+from film.pipeline import astra
+from film.pipeline.astra import Question, jpeg, shrunk
 from film.pipeline.runner import CHUNK_S, Context
 from film.pipeline.whole import RIMS, Whole, between
 from film.vision.camera import to_pixel
@@ -22,7 +23,9 @@ from film.vision.video import Image, frames
 
 FOOT_S = 0.15  # a player's feet are drawn from a position at most this far away in time
 SHOT_S, OTHER_S = (-1.0, 3.0), (-1.5, 1.5)  # around the event, what a second look shows
-SHOT_FPS, RIM_FPS = 4.0, 10.0
+RIM_S = (0.2, 2.6)  # after a shot, when the ball may reach the ring: from a tip-in to a heave
+SHOT_FPS, RIM_FPS = 4.0, 15.0  # the ball is in the net for about 0.2 s
+AT_ONCE = 3  # events in one request, each with its own one or two pictures
 CHECK_COLUMNS, CHECK_WIDTH = 3, 640
 RIM_COLUMNS, RIM_WIDTH = 6, 320
 RIM_FT = 5.0  # shown on each side of the ring
@@ -56,7 +59,11 @@ def checks(ctx: Context) -> bytes:
         make = _question(ctx, whole, event, question, letters, partial(views, chunk))
         asked.append((event, letters, make))
     asked.sort(key=lambda one: one[0].type != "shot")
-    answers = ask_all(ctx, "checks", [make for _, _, make in asked], ShotCheck)
+    makes = [make for _, _, make in asked]
+    groups = [makes[i : i + AT_ONCE] for i in range(0, len(makes), AT_ONCE)]
+    looks = astra.side_by_side([partial(_look, ctx, group) for group in groups])
+    answers = [answer for group in looks for answer in group]
+    astra.check(answers)
     for (event, letters, _), answer in zip(asked, answers, strict=True):
         after[event.id] = (
             apply_check(event, ShotAnswer(**answer.model_dump()), letters)
@@ -69,6 +76,24 @@ def checks(ctx: Context) -> bytes:
             for stretch in whole.stretches
         ]
     )
+
+
+def _look(ctx: Context, makes: list[Callable[[], Question]]) -> list[ShotCheck | None]:
+    """The answers for a few events. They are kept one by one, so that an event is not asked about
+    again when a later run has it beside others."""
+    questions = [make() for make in makes]
+    answers = [astra.recall(ctx, "checks", question, ShotCheck) for question in questions]
+    left = [i for i, answer in enumerate(answers) if answer is None]
+    if left:
+        words = prompts.checks([(questions[i][0], len(questions[i][1])) for i in left])
+        pictures = [picture for i in left for picture in questions[i][1]]
+        reply = astra.send(ctx, "checks", (words, pictures), Checks)
+        for one in reply.events if reply else []:
+            if 0 <= one.event < len(left):
+                i = left[one.event]
+                answers[i] = answer = ShotCheck(**one.model_dump(exclude={"event"}))
+                astra.keep(ctx, questions[i], answer)
+    return answers
 
 
 def _letters(whole: Whole, t: float) -> dict[str, Track]:
@@ -106,7 +131,7 @@ def _question(
                     _write(small, letter, (foot[0] * scale, foot[1] * scale))
             cells.append((f"{len(cells)}", small))
         pictures = [jpeg(sheet(cells, CHECK_COLUMNS))]
-        close = _at_the_rim(ctx, event.t, b, whole.ball, views()) if shot else []
+        close = _at_the_rim(ctx, event.t, whole, views()) if shot else []
         if close:
             pictures.append(jpeg(sheet(close, RIM_COLUMNS)))
         return prompts.check(event.type, question, at, bool(close)), pictures
@@ -120,17 +145,20 @@ def _write(image: Image, letter: str, at: tuple[float, float]) -> None:
         cv2.putText(image, letter, spot, cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, thick)
 
 
-def _at_the_rim(
-    ctx: Context, t: float, until: float, ball: list[BallPoint], views: Views
-) -> list[tuple[str, Image]]:
+def _at_the_rim(ctx: Context, t: float, whole: Whole, views: Views) -> list[tuple[str, Image]]:
     """The ring the ball went to, close up."""
-    flight = between(ball, t, until)
-    if not flight:
-        return []
-    end = min(RIMS, key=lambda e: min(math.dist((b.x, b.y), RIMS[e][:2]) for b in flight))
+    start, until = (t + by for by in RIM_S)
+    spots = [(p.x, p.y) for p in between(whole.ball, start, until)]
+    if not spots:  # then the end where the players are
+        near = (between(path, t - FOOT_S, t + FOOT_S) for path in whole.people.values())
+        across = [p.x for rows in near for p in rows]
+        if not across:
+            return []
+        spots = [(float(np.median(across)), RIMS["left"][1])]
+    end = min(RIMS, key=lambda e: min(math.dist(spot, RIMS[e][:2]) for spot in spots))
     x, y, z = RIMS[end]
     out: list[tuple[str, Image]] = []
-    for at, image in frames(ctx.video, t, until, fps=RIM_FPS):
+    for at, image in frames(ctx.video, start, until, fps=RIM_FPS):
         view = views.at(at)
         if view is None:
             continue

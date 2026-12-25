@@ -186,6 +186,8 @@ class FakeAstra:
         self.lock = threading.Lock()
         self.asked: list[tuple[str, str]] = []  # what was wanted, and a hash of the question
         self.seen: list[tuple[str, float]] = []  # what was wanted, and each moment shown for it
+        self.looked: list[str] = []  # a hash for each event that was looked at again
+        self.rims = 0  # of those, how many had the ring close up
         self.dead: list[tuple[float, float]] = []
         self.no_court = False
         self.refuse: dict[int, Exception] = {}  # by how many questions came before
@@ -257,24 +259,37 @@ class FakeAstra:
                 )
         return {"events": events}, times
 
-    def ShotCheck(self, prompt: str, pictures: list[Image]) -> tuple[Any, list[float]]:
-        times = [when(cell) for cell in cells(pictures[0], 3)]
-        told = re.search(r"at about frame (\d+)", prompt)
-        assert told
-        middle = times[int(told[1])]
-        kind = re.search(r"\b(pass|steal|shot|rebound|turnover)\b", prompt)
-        assert kind
-        same = [said for said in LOG if said[1] == kind[1]]
-        _, _, _, player, to, result, value = min(same, key=lambda said: abs(said[0] - middle))
-        letters = {n: chr(ord("A") + i) for i, n in enumerate(in_order(middle))}
-        first = to if kind[1] == "pass" and to else player
-        return {
-            "shooter": letters[first],
-            "made": result == "make" if result else None,
-            "value": value,
-            "passer": letters[player] if to else None,
-            "sure": True,
-        }, times
+    def Checks(self, prompt: str, pictures: list[Image]) -> tuple[Any, list[float]]:
+        """One request about a few events, each with pictures of its own."""
+        times: list[float] = []
+        events = []
+        for part in re.split(r"\nEvent ", prompt)[1:]:
+            told = re.match(
+                r"(\d+), pictures? (\d+)(?: and (\d+))?:\nWe think there was a (\w+)"
+                r" at about frame (\d+)",
+                part,
+            )
+            assert told
+            picture = pictures[int(told[2])]
+            shown = [when(cell) for cell in cells(picture, 3)]
+            times += shown
+            with self.lock:
+                self.looked.append(hashlib.sha256(picture.tobytes()).hexdigest())
+                self.rims += told[3] is not None
+            middle, kind = shown[int(told[5])], told[4]
+            same = [said for said in LOG if said[1] == kind]
+            _, _, _, player, to, result, value = min(same, key=lambda one: abs(one[0] - middle))
+            letters = {n: chr(ord("A") + i) for i, n in enumerate(in_order(middle))}
+            answer = {
+                "event": int(told[1]),
+                "shooter": letters[to if to else player],
+                "made": result == "make" if result else None,
+                "value": value,
+                "passer": letters[player] if to else None,
+                "sure": True,
+            }
+            events.append(answer)
+        return {"events": events}, times
 
 
 def limit(retry_at: datetime | None) -> codex.PlanLimit:

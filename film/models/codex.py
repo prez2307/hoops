@@ -142,6 +142,14 @@ class ShotCheck(BaseModel):
     sure: bool
 
 
+class EventCheck(ShotCheck):
+    event: int
+
+
+class Checks(BaseModel):
+    events: list[EventCheck]
+
+
 class PlayFrame(BaseModel):
     frame: int
     state: Literal["live", "dead", "unclear"]

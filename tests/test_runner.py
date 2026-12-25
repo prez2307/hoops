@@ -256,6 +256,31 @@ def test_whole_game_steps_run_on_what_is_finished(game: int, ctx: Context) -> No
     assert after == seen  # all of them saw the same chunks
 
 
+def test_whole_game_steps_leave_no_gap_behind(
+    game: int, ctx: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "FIRST_PLAYS", 1)
+    monkeypatch.setattr(runner, "MORE_PLAYS", 1)
+    others = threading.Semaphore(0)
+    seen: list[list[int]] = []
+
+    def ask(c: Context) -> bytes:
+        if c.chunk == 0:  # the first answer comes last
+            assert all(others.acquire(timeout=10) for _ in range(3))
+        else:
+            others.release()
+        return b""
+
+    def tail(c: Context) -> bytes:
+        seen.append(sorted(c.settled))
+        return b""
+
+    steps = [Step("log", 1, (), True, ask, lane="astra"), whole("game", ("log",), tail)]
+    run_game(game, steps, ctx, noop)
+    assert all(chunks == list(range(len(chunks))) for chunks in seen)
+    assert seen[-1] == [0, 1, 2, 3, 4]
+
+
 def test_a_range_runs_only_its_chunks(game: int, ctx: Context) -> None:
     calls: list[int] = []
     seen: list[list[int]] = []

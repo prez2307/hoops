@@ -31,7 +31,7 @@ from film.pipeline.whole import RIMS, Logged, Plays, Span, Tracked, game, replay
 from film.vision.ball import ball_track
 from film.vision.camera import View, solve_marks
 from film.vision.detect import MODELS, Detector, Seen, detect_chunk
-from film.vision.follow import find_again, find_marks, follow
+from film.vision.follow import find_again, find_marks, follow, judge
 from film.vision.identity import identify
 from film.vision.looks import anchor_times
 from film.vision.track import follow_people
@@ -133,7 +133,8 @@ def _court(ctx: Context) -> bytes:
     astra = _Marks(ctx, "court")
     marks = find_marks(ctx.video, _places(plays.live, COURT_PLACES), astra.read)
     astra.check()
-    return pickle.dumps(solve_marks(marks, plays.size, Court())[1] if marks else {})
+    views = solve_marks(marks, plays.size, Court())[1] if marks else {}
+    return pickle.dumps(judge(ctx.video, views) if views else {})
 
 
 def _places(spans: list[Span], count: int) -> list[float]:
@@ -214,7 +215,9 @@ def _views(ctx: Context, people: Callable[[float], list[Box]], a: float, b: floa
     astra.check()
     good = [] if _lost(views) else [view for view in views if view.ok]
     some = good[:: max(1, len(good) // 5)]
-    ctx.store.put(key(ctx.chunk), pickle.dumps({view.t: view for view in some}))
+    fresh = judge(ctx.video, {view.t: view for view in some}) if some else {}
+    fresh = {t: view for t, view in fresh.items() if view.ok}
+    ctx.store.put(key(ctx.chunk), pickle.dumps(fresh))
     return views
 
 

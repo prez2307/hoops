@@ -19,7 +19,8 @@ from sqlalchemy.orm import Session
 
 from film import __main__ as command
 from film.api.app import create_app
-from film.pipeline import astra, db, runner, steps, whole
+from film.models import codex
+from film.pipeline import astra, checks, db, runner, steps, whole
 from film.pipeline.replay import Replay, browser_key, replay_key
 from film.pipeline.runner import Context, run_game
 from film.pipeline.store import LocalStore
@@ -117,8 +118,8 @@ def world(new_world: Callable[[], World]) -> World:
     return new_world()
 
 
-def asked_twice(fake: FakeAstra) -> list[tuple[str, str]]:
-    return [question for question, times in Counter(fake.asked).items() if times > 1]
+def asked_twice(fake: FakeAstra) -> list[Any]:
+    return [one for one, times in Counter([*fake.asked, *fake.looked]).items() if times > 1]
 
 
 def test_from_video_to_replays(world: World) -> None:
@@ -153,6 +154,9 @@ def test_from_video_to_replays(world: World) -> None:
     ]
     numbers = {track: number for track, (_, number) in who[0].items()}
     assert [numbers[e.track or 0] for e in shots] == ["12", "13"]
+    assert world.astra.rims == 2
+    # Up to three events go in one request.
+    assert world.astra.count("Checks") == math.ceil(len(world.astra.looked) / 3)
 
     # A second run finds everything done.
     asked, looked = len(world.astra.asked), len(world.detector.at)
@@ -205,8 +209,8 @@ def test_a_plan_limit_waits_and_carries_on(world: World, monkeypatch: pytest.Mon
 
 
 def test_a_stop_loses_only_the_chunk_in_hand(world: World) -> None:
-    world.astra.dead = [(50.0, 70.0)]
-    world.detector.stop_at = 45.0
+    world.astra.dead = [(36.0, 70.0)]
+    world.detector.stop_at = 33.0
     with pytest.raises(KeyboardInterrupt):
         world.run()
     for thread in threading.enumerate():
@@ -216,9 +220,9 @@ def test_a_stop_loses_only_the_chunk_in_hand(world: World) -> None:
     world.detector.stop_at = math.inf
     world.run()
     again = world.detector.at[len(first) :]
-    assert max(first) == pytest.approx(44.9) and min(again) == 30.0
+    assert max(first) == pytest.approx(32.9) and min(again) == 30.0
     assert not asked_twice(world.astra)
-    assert len(world.replays()) == 3
+    assert len(world.replays()) == 2
 
 
 def test_half_time_costs_nothing(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -237,6 +241,8 @@ def test_plays_appear_early_and_nothing_is_asked_again(
 ) -> None:
     monkeypatch.setattr(runner, "FIRST_PLAYS", 1)
     monkeypatch.setattr(runner, "MORE_PLAYS", 1)
+    monkeypatch.setitem(runner.LANES, "astra", 1)  # so that chunk 0 is finished alone
+    world.astra.dead = [(36.0, 70.0)]
     early: list[list[Replay]] = []
     ids: list[int] = []  # of the first possession, each time
 
@@ -246,10 +252,10 @@ def test_plays_appear_early_and_nothing_is_asked_again(
             ids.append(world.ids()[0])
 
     world.run(watch)
-    assert len(early) == 3
+    assert len(early) >= 2
     # Dark's possession is still going on at 30 s, so only the one before it is shown.
     assert [play.offense for play in early[0]] == ["home"]
-    assert len(early[-1]) == 5
+    assert [play.offense for play in early[-1]] == ["home", "away"]
     first, last = early[0][0], early[-1][0]
     assert (first.start, first.end, first.ball) == (last.start, last.end, last.ball)
     assert len(set(ids)) == 1  # it keeps its address
@@ -322,3 +328,24 @@ def test_play_before_a_failed_chunk_is_all_there_will_be() -> None:
         ((5.0, 60.0), True),
         ((90.0, 100.0), True),
     ]
+
+
+def test_only_the_event_without_an_answer_is_asked_about_again(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[int] = []
+
+    def ask(prompt: str, images: list[Path], schema: type[codex.Checks]) -> codex.Checks:
+        sent.append(len(images))
+        facts = {"shooter": "A", "made": None, "value": None, "passer": None, "sure": True}
+        # The first reply leaves out event 1 and makes up an event 7.
+        events = [{"event": i, **facts} for i in ((0, 2, 7) if len(sent) == 1 else (0,))]
+        return schema.model_validate({"events": events})
+
+    monkeypatch.setattr(astra.codex, "ask", ask)
+    ctx = Context(world.store, world.db, world.game)
+    makes = [lambda i=i: (f"event {i}", [bytes([i])] * (i + 1)) for i in range(3)]
+    first = checks._look(ctx, makes)
+    assert [answer is None for answer in first] == [False, True, False]
+    assert None not in checks._look(ctx, makes)
+    assert sent == [6, 2]

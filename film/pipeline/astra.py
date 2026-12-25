@@ -48,36 +48,66 @@ def shrunk(image: Image, width: int) -> Image:
     return np.asarray(cv2.resize(image, size, interpolation=cv2.INTER_AREA), np.uint8)
 
 
-def ask[T: BaseModel](ctx: Context, step: str, question: Question, schema: type[T]) -> T | None:
+def _key(ctx: Context, question: Question, schema: type[BaseModel]) -> str:
     prompt, pictures = question
     form = json.dumps(codex.strict_schema(schema), sort_keys=True)
     parts = [prompt.encode(), form.encode(), *pictures]
     each = b"".join(hashlib.sha256(part).digest() for part in parts)
-    key = f"games/{ctx.game_id}/answers/{hashlib.sha256(each).hexdigest()}.json"
-    if ctx.store.exists(key):
-        _note(ctx, step, "reused", 0.0)
-        return schema.model_validate_json(ctx.store.get(key))
+    return f"games/{ctx.game_id}/answers/{hashlib.sha256(each).hexdigest()}.json"
+
+
+def recall[T: BaseModel](ctx: Context, step: str, question: Question, schema: type[T]) -> T | None:
+    """The answer from an earlier time."""
+    key = _key(ctx, question, schema)
+    if not ctx.store.exists(key):
+        return None
+    _note(ctx, step, "reused", 0.0)
+    return schema.model_validate_json(ctx.store.get(key))
+
+
+def keep(ctx: Context, question: Question, answer: BaseModel) -> None:
+    ctx.store.put(_key(ctx, question, type(answer)), answer.model_dump_json().encode())
+
+
+def send[T: BaseModel](ctx: Context, step: str, question: Question, schema: type[T]) -> T | None:
+    """One request, whatever is kept."""
+    prompt, pictures = question
     began = time.monotonic()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         paths = [Path(folder) / f"{i}.jpg" for i in range(len(pictures))]
         for path, picture in zip(paths, pictures, strict=True):
             path.write_bytes(picture)
         answer = codex.ask(prompt, paths, schema)
-    if answer is not None:
-        ctx.store.put(key, answer.model_dump_json().encode())
     _note(ctx, step, "unanswered" if answer is None else "asked", time.monotonic() - began)
     return answer
+
+
+def ask[T: BaseModel](ctx: Context, step: str, question: Question, schema: type[T]) -> T | None:
+    answer = recall(ctx, step, question, schema)
+    if answer is None:
+        answer = send(ctx, step, question, schema)
+        if answer is not None:
+            keep(ctx, question, answer)
+    return answer
+
+
+def side_by_side[T](jobs: Sequence[Callable[[], T]]) -> list[T]:
+    with ThreadPoolExecutor(codex.MOST_AT_ONCE) as pool:
+        return list(pool.map(lambda job: job(), jobs))
 
 
 def ask_all[T: BaseModel](
     ctx: Context, step: str, questions: Sequence[Callable[[], Question]], schema: type[T]
 ) -> list[T | None]:
     """The answers, in the order of the questions, which are made only when it is their turn."""
-    with ThreadPoolExecutor(codex.MOST_AT_ONCE) as pool:
-        answers = list(pool.map(lambda make: ask(ctx, step, make(), schema), questions))
+    answers = side_by_side([lambda make=make: ask(ctx, step, make(), schema) for make in questions])
+    check(answers)
+    return answers
+
+
+def check(answers: Sequence[object]) -> None:
     if answers and all(answer is None for answer in answers):
         raise NoAnswer(f"Astra answered none of {len(answers)} questions")
-    return answers
 
 
 # --- What it took

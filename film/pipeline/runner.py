@@ -183,11 +183,7 @@ class _Job:
             if not any((name, WHOLE) in todo for name in self.late) and not any(
                 (name, WHOLE) in self.ready for name in self.late
             ):
-                finished = [
-                    c
-                    for c in self.chunks
-                    if all(self.state.get((n, c), "absent") != "absent" for n in chunked)
-                ]
+                finished = self.in_a_row(chunked)
                 last = not todo and not working and finished != shown
                 if self.late and (last or len(finished) >= next_plays):
                     self.finished = shown = finished
@@ -199,6 +195,18 @@ class _Job:
             if not todo and not working:
                 return
             self.wait(todo)
+
+    def in_a_row(self, chunked: list[str]) -> list[int]:
+        """The finished chunks before the first one still to come. One after that could show a
+        possession that began in the gap. Chunks outside the span are not to come."""
+        out = []
+        for chunk in self.chunks:
+            states = [self.state.get((name, chunk)) for name in chunked]
+            if None in states:
+                break
+            if "absent" not in states:
+                out.append(chunk)
+        return out
 
     def start(self, task: Task) -> bool:
         """Settle a task that needs no work, or start it if it can go now. False: not yet."""

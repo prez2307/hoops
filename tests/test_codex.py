@@ -280,7 +280,7 @@ SCHEMAS: list[type[BaseModel]] = [
     codex.PlayLog,
     codex.CourtPoints,
     codex.Scoreboard,
-    codex.ShotCheck,
+    codex.Checks,
     codex.PlaySheet,
 ]
 
