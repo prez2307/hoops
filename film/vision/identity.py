@@ -1,12 +1,12 @@
 """Who is who. Astra's looks decide it; the local tracks only connect one look to the next.
 
-The order: `identify` puts the tracks onto the players and reads their sides and numbers, `join`
-the players who left the picture and came back, then `track.smooth` each finished path.
+The order: `identify` puts the tracks of a chunk onto the players, `lineup.name_pieces` says over
+the whole game which pieces are one player, then `track.smooth` each finished path.
 
 Two things say that somebody is still the same person after he passed close to others: the local
 track, and Astra's id. Either can move to the wrong person there. A number Astra reads counts for
 more than its id, and where nothing settles it the player gets a new id: a missing name is better
-than a wrong one, and `join` can still put the pieces together by number.
+than a wrong one, and `name_pieces` can still put the pieces together by number.
 
 The cutting in `pull` took the place of split_swapped_tracks from ClutchMetrics
 (https://github.com/raghav1210gupta/ClutchMetrics, MIT, see THIRD_PARTY.md).
@@ -25,7 +25,7 @@ from scipy.optimize import linear_sum_assignment
 
 from film.domain.types import Anchor, AnchorPoint, Position
 from film.vision.camera import View
-from film.vision.looks import MARK, SAME_PLACE, UNSURE, chain, numbers, sides, votes_for, winner
+from film.vision.looks import MARK, SAME_PLACE, UNSURE, chain, votes_for, winner
 from film.vision.track import TOP_SPEED, Floats, Point, Views, fill, floor_spot
 
 CLOSE_FT = 6.0  # tracks and ids can only change person this near somebody else
@@ -538,65 +538,23 @@ def _renamed(
     return out
 
 
-# --- Everything together, and players who come back
+# --- Everything together
 
 
 def identify(
     tracks: Mapping[int, list[Position]],
     groups: list[list[Anchor]],
     views: Sequence[View],
-    roster: Mapping[str, set[str]] | None,
-) -> tuple[
-    dict[int, list[Position]], dict[int, str], dict[int, str | None], list[Anchor], dict[int, str]
-]:
-    """One track per person, the side and the number of each track, the looks with every mark and
-    holder under the id of the person it is on, and that id for each track Astra marked.
+) -> tuple[dict[int, list[Position]], list[Anchor], dict[int, str]]:
+    """One track per person, the looks with every mark and holder under the id of the person it is
+    on, and that id for each track Astra marked.
 
     `groups` are the looks of each request as Astra gave them, not chained yet. Without a camera
     nothing can be matched: the tracks come back unnamed, and no looks.
 
     In the looks returned, `sure` is lowered on marks near two people, because what Astra says
-    there may be of the other one. A track without a mark is side "other" and has no number.
+    there may be of the other one.
     """
     looks = chain(groups, views[0].lens.size[0]) if views else []
     people, who, looks = pull(tracks, looks, views)
-    side = sides(looks)
-    number = numbers(looks, side, roster)
-    names = {track: who.get(track, "") for track in people}
-    return (
-        people,
-        {track: side.get(name, "other") for track, name in names.items()},
-        {track: number.get(name) for track, name in names.items()},
-        looks,
-        who,
-    )
-
-
-def join(
-    tracks: Mapping[int, list[Position]],
-    sides: Mapping[int, str],
-    numbers: Mapping[int, str | None],
-) -> dict[int, int]:
-    """Every track's id to the id of the player's first track. Sides and numbers are by track.
-
-    Tracks are one player when side and number are known and the same, they are never there at
-    the same time, and nobody had to run faster than TOP_SPEED. When more than one earlier
-    player fits, they stay apart.
-    """
-    out = {track: track for track in tracks}
-    ends: dict[tuple[str, str], dict[int, Position]] = defaultdict(dict)
-    for track, points in sorted(tracks.items(), key=lambda item: item[1][0].t if item[1] else 0):
-        side, number = sides.get(track), numbers.get(track)
-        if not points or side not in ("home", "away") or not number:
-            continue
-        start = points[0]
-        known = ends[side, number]
-        fits = [first for first, end in known.items() if _reachable(end, start)]
-        out[track] = fits[0] if len(fits) == 1 else track
-        known[out[track]] = points[-1]
-    return out
-
-
-def _reachable(end: Position, start: Position) -> bool:
-    apart = math.dist((end.x, end.y), (start.x, start.y)) - end.err_ft - start.err_ft
-    return start.t > end.t and apart <= TOP_SPEED * (start.t - end.t)
+    return people, looks, who

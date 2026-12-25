@@ -347,8 +347,7 @@ def _track(ctx: Context) -> bytes:
     views: list[View] = pickle.loads(ctx.read("camera"))
     groups: list[list[Anchor]] = pickle.loads(ctx.read("anchors"))
     tracks = follow_people({s.t: s.people for s in seen}, views)
-    # Sides and numbers are read again over the whole game.
-    people, _, _, looks, who = identify(tracks, groups, views, None)
+    people, looks, who = identify(tracks, groups, views)
     ball = ball_track({s.t: s.ball for s in seen}, looks, people, RIMS, views)
     return pickle.dumps(Tracked(people, who, looks, ball))
 
@@ -370,7 +369,7 @@ STEPS: list[Step] = [
     Step("quick", 1, ("plays", "detect", "camera"), True, _quick, also=_live, partly=("plays",)),
     Step(
         "anchors",
-        1,
+        2,
         ("plays", "detect"),
         True,
         _anchors,
@@ -390,8 +389,8 @@ STEPS: list[Step] = [
         also=lambda ctx: [_live(ctx), prompts.log(0)],
         partly=("plays",),
     ),
-    Step("track", 2, ("detect", "camera", "anchors"), True, _track),
-    Step("game", 1, ("plays", "track", "log"), False, game, also=roster),
+    Step("track", 3, ("detect", "camera", "anchors"), True, _track),
+    Step("game", 2, ("plays", "track", "log"), False, game, also=roster),
     Step("checks", 1, ("game", "camera"), False, checks, lane="astra", also=check_words),
     Step("replay", 1, ("plays", "game", "checks"), False, replay),
 ]

@@ -1,5 +1,5 @@
 """What Astra's looks say: when to ask for them, one set of ids over all of them, and the side
-and number of each id. identity.py puts the local tracks under these ids.
+of each id. identity.py puts the local tracks under these ids, and lineup.py reads the numbers.
 
 The rules for believing a number are ported from ClutchMetrics
 (https://github.com/raghav1210gupta/ClutchMetrics, model/jersey_numbers.py, decide_numbers, MIT,
@@ -17,8 +17,8 @@ from scipy.optimize import linear_sum_assignment
 from film.domain.types import Anchor, AnchorPoint
 
 GROUP = 4  # frames in one request
-STEP_S = 1.5
-CROWDED_STEP_S = 0.3
+STEP_S = 3.0  # lineup.py names as much with this as with twice the looks
+CROWDED_STEP_S = 0.6
 SAME_S = 0.02  # two looks this close in time are at one frame
 
 # Shares of the picture's width. Astra's marks are off by about 11 px at 1708.
@@ -34,8 +34,6 @@ CLEARLY = 5.0
 UNSURE = 0.5  # what a mark or a read counts that Astra was not sure of
 
 SIDES = {"light": "home", "dark": "away"}
-READS = 5  # agreeing reads needed without a roster, since Astra repeats a misread
-ROSTER_READS = 3
 MARGIN = 2.0  # times the votes of the runner-up
 
 
@@ -157,7 +155,7 @@ def chain(groups: list[list[Anchor]], width: int) -> list[Anchor]:
     """One set of ids across requests, matched on the frame each shares with the one before.
 
     `width` is the picture's, in the pixels of the marks. Who is not clearly the same player
-    gets a new id: `pull` and `join` can still connect him, but nothing undoes a wrong match.
+    gets a new id: `pull` and `name_pieces` can still connect him, but nothing undoes a wrong match.
     """
     out: list[Anchor] = []
     for n, group in enumerate(groups):
@@ -184,7 +182,7 @@ def chain(groups: list[list[Anchor]], width: int) -> list[Anchor]:
     return out
 
 
-# --- Sides and numbers
+# --- Sides
 
 
 def _by_id(anchors: list[Anchor]) -> dict[str, list[AnchorPoint]]:
@@ -203,33 +201,3 @@ def sides(anchors: list[Anchor]) -> dict[str, str]:
         light, dark = votes.get("light", 0), votes.get("dark", 0)
         out[name] = "other" if light == dark else SIDES["light" if light > dark else "dark"]
     return out
-
-
-def numbers(
-    anchors: list[Anchor],
-    sides: Mapping[str, str],
-    roster: Mapping[str, set[str]] | None,
-) -> dict[str, str | None]:
-    """The jersey number of each player, None when the looks do not settle it.
-
-    `roster` has the numbers of each side. A side that is not in it is read as if there were
-    no roster.
-    """
-    players = _by_id(anchors)
-    won: dict[str, tuple[str, float]] = {}
-    for name, points in players.items():
-        listed = (roster or {}).get(sides.get(name, "other"))
-        best = winner(votes_for(points, "number"))
-        enough = best and best[1] >= (ROSTER_READS if listed else READS)
-        if best and enough and (not listed or best[0] in listed):
-            won[name] = best
-    # Two players of one side in one picture cannot share a number.
-    beaten = set()
-    for look in anchors:
-        here = [p.id for p in look.players if p.id in won]
-        for a in here:
-            for b in here:
-                same = won[a][0] == won[b][0] and sides.get(a) == sides.get(b)
-                if a != b and same and won[a][1] < MARGIN * won[b][1]:
-                    beaten.add(a)
-    return {name: won[name][0] if name in won and name not in beaten else None for name in players}

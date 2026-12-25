@@ -8,8 +8,8 @@ import pytest
 
 from film.domain.types import Anchor, AnchorPoint, Position
 from film.vision.camera import View, to_pixel
-from film.vision.identity import identify, join, pull
-from film.vision.looks import anchor_times, chain, numbers, sides
+from film.vision.identity import identify, pull
+from film.vision.looks import _by_id, anchor_times, chain, sides, votes_for, winner
 from film.vision.track import follow_people
 from tests.test_track import camera, film
 
@@ -61,14 +61,14 @@ def reads(name: str, side: str, *values: str | None, sure: bool = True) -> list[
 
 
 def test_looks_come_in_fours_that_share_a_frame() -> None:
-    groups = anchor_times(0, 12, [])
-    assert groups == [[0, 1.5, 3, 4.5], [4.5, 6, 7.5, 9], [9, 10.5]]
+    groups = anchor_times(0, 24, [])
+    assert groups == [[0, 3, 6, 9], [9, 12, 15, 18], [18, 21]]
     assert anchor_times(3, 4, []) == [[3]] and anchor_times(3, 3, []) == []
 
 
 def test_looks_are_closer_together_in_a_crowd() -> None:
     times = sorted({t for group in anchor_times(0, 6, [(2, 3)]) for t in group})
-    assert times == [0, 1.5, 2, 2.3, 2.6, 2.9, 3.2, 4.7]
+    assert times == [0, 2, 2.6, 3.2]
 
 
 # --- One set of ids
@@ -203,11 +203,14 @@ def by_name(result: Pulled) -> dict[str, list[Position]]:
     return {name: result[0][i] for i, name in result[1].items()}
 
 
-def by_number(result: Pulled) -> dict[str | None, list[Position]]:
-    """The paths of the players whose number is known, by a roster of 12 and 23."""
-    _, _, looks = result
-    found = numbers(looks, sides(looks), {"home": {"12", "23"}})
-    return {found[name]: path for name, path in by_name(result).items() if found[name]}
+def by_number(result: Pulled) -> dict[str, list[Position]]:
+    """The paths of the players whose number was read at least three times."""
+    found = {name: winner(votes_for(p, "number")) for name, p in _by_id(result[2]).items()}
+    return {
+        best[0]: path
+        for name, path in by_name(result).items()
+        if (best := found[name]) and best[1] >= 3
+    }
 
 
 def far_off(points: list[Position], path: Path) -> list[float]:
@@ -281,12 +284,6 @@ def test_an_id_alone_does_not_connect_tracks_that_broke_in_a_crowd() -> None:
     looks = [exchange(t, views, t > 3, read=False) for t in times]
     out = by_name(pulled(tracks, looks, views))
     assert len(out) == 4 and not far_off(out["A"], left) and not far_off(out["B"], right)
-    # With numbers each player is whole, whatever the ids.
-    looks = [exchange(t, views, t > 3) for t in times]
-    result = pulled(tracks, looks, views)
-    known = numbers(result[2], sides(result[2]), {"home": {"12", "23"}})
-    by_track = {i: known[name] for i, name in result[1].items()}
-    assert len(set(join(result[0], dict.fromkeys(by_track, "home"), by_track).values())) == 2
 
 
 def test_one_misread_does_not_break_a_player() -> None:
@@ -383,8 +380,7 @@ def test_track_works_with_no_anchors() -> None:
     for looks in ([], [Anchor(1.5, [], None)]):
         out, names, _ = pulled(tracks, looks, views)
         assert out == tracks and len(out) == 2 and names == {}
-    assert sides([]) == {} and numbers([], {}, None) == {}
-    assert join(tracks, {}, {}) == {1: 1, 2: 2}
+    assert sides([]) == {}
 
 
 def test_broken_track_becomes_one_player() -> None:
@@ -415,7 +411,7 @@ def test_the_looks_come_back_with_the_ids_of_the_players() -> None:
     assert after[-1].holder == "A"
 
 
-def test_identify_chains_requests_and_gives_sides_and_numbers_by_track() -> None:
+def test_identify_chains_requests_and_keeps_one_id_for_each_player() -> None:
     views = camera(6)
     # The ids are the other way round in the second request, which reads no numbers.
     groups = [
@@ -423,11 +419,8 @@ def test_identify_chains_requests_and_gives_sides_and_numbers_by_track() -> None
         [exchange(t, views, True, read=False) for t in (1.5, 2, 4.5, 5.2)],
     ]
     tracks = steady(views) | {3: track(3, views, lambda t: (70, 45), end=1)}  # nobody marks him
-    roster = {"home": {"12", "23"}}
-    people, side, number, looks, who = identify(tracks, groups, views, roster)
+    people, looks, who = identify(tracks, groups, views)
     assert set(people) == {1, 2, 3}
-    assert number == {1: "12", 2: "23", 3: None}
-    assert side == {1: "home", 2: "home", 3: "other"}
     assert set(who) == {1, 2} and set(who.values()) == {p.id for p in looks[0].players}
     assert [a.t for a in looks] == [0, 0.5, 1, 1.5, 2, 4.5, 5.2]
     for look in looks:
@@ -439,102 +432,13 @@ def test_identify_chains_requests_and_gives_sides_and_numbers_by_track() -> None
 def test_identify_names_nobody_without_a_camera() -> None:
     tracks = {1: track(1, camera(1), left)}
     look = Anchor(0, [mark("A", number="12")], None, "A")
-    assert identify(tracks, [[look], [look]], [], None) == (tracks, {1: "other"}, {1: None}, [], {})
+    assert identify(tracks, [[look], [look]], []) == (tracks, [], {})
 
 
-# --- Sides and numbers
+# --- Sides
 
 
 def test_lighter_shirts_are_home_and_a_split_vote_is_unknown() -> None:
     looks = reads("A", "light", None, None) + reads("A", "dark", None)
     looks += reads("B", "dark", None) + reads("C", "dark", None) + reads("C", "light", None)
     assert sides(looks) == {"A": "home", "B": "away", "C": "other"}
-
-
-def test_same_number_on_both_teams_stays_separate() -> None:
-    looks = reads("A", "light", *["12"] * 5) + reads("B", "dark", *["12"] * 5)
-    who = sides(looks)
-    found = numbers(looks, who, None)
-    assert found == {"A": "12", "B": "12"}
-    tracks = {1: still(1, 0, 3), 2: still(2, 5, 8)}
-    assert join(tracks, {1: who["A"], 2: who["B"]}, {1: "12", 2: "12"}) == {1: 1, 2: 2}
-
-
-def test_number_not_on_the_roster_is_unknown() -> None:
-    roster = {"home": {"12", "23"}}
-    assert numbers(reads("A", "light", *["84"] * 5), {"A": "home"}, roster) == {"A": None}
-    # A side with no roster is read without one.
-    assert numbers(reads("B", "dark", *["84"] * 5), {"B": "away"}, roster) == {"B": "84"}
-
-
-def test_a_roster_needs_fewer_reads() -> None:
-    looks = reads("A", "light", "23", "20", "23", "23", "23")
-    assert numbers(looks, {"A": "home"}, None) == {"A": None}
-    assert numbers(looks, {"A": "home"}, {"home": {"12", "23"}}) == {"A": "23"}
-    # A number off the roster still speaks against the others.
-    looks = reads("A", "light", *["84"] * 3, *["23"] * 3)
-    assert numbers(looks, {"A": "home"}, {"home": {"12", "23"}}) == {"A": None}
-    one = reads("A", "light", "23", "23")
-    assert numbers(one, {"A": "home"}, {"home": {"12", "23"}}) == {"A": None}
-
-
-@pytest.mark.parametrize(
-    "looks, number",
-    [
-        (reads("A", "light", *["23"] * 4), None),
-        (reads("A", "light", *["23"] * 5), "23"),
-        (reads("A", "light", *["23"] * 9, sure=False), None),
-        (reads("A", "light", *["23"] * 10, sure=False), "23"),
-        (reads("A", "light", *["23"] * 5, *["20"] * 3), None),
-    ],
-)
-def test_without_a_roster_five_agreeing_reads_are_needed(
-    looks: list[Anchor], number: str | None
-) -> None:
-    assert numbers(looks, {"A": "home"}, None) == {"A": number}
-
-
-def test_two_players_in_one_picture_cannot_share_a_number() -> None:
-    looks = [Anchor(i, [mark("A", number="4"), mark("B", number="4")], None) for i in range(5)]
-    who = {"A": "home", "B": "home"}
-    assert numbers(looks, who, None) == {"A": None, "B": None}
-    looks += reads("A", "light", "4")  # six against five
-    assert numbers(looks, who, None) == {"A": None, "B": None}
-    looks += reads("A", "light", *["4"] * 4)  # ten against five
-    assert numbers(looks, who, None) == {"A": "4", "B": None}
-
-
-# --- Players who come back
-
-
-def still(number: int, start: float, end: float, x: float = 20) -> list[Position]:
-    return [
-        Position(start + i * 0.1, number, x, 25, 0.5, True, True, None)
-        for i in range(round((end - start) * 10) + 1)
-    ]
-
-
-HOME = {1: "home", 2: "home", 3: "home"}
-
-
-def test_long_absence_joins_when_number_and_side_match() -> None:
-    tracks = {1: still(1, 0, 3), 2: still(2, 9, 12, x=50), 3: still(3, 13, 14)}
-    assert join(tracks, HOME, {1: "12", 2: "12", 3: "12"}) == {1: 1, 2: 1, 3: 3}
-
-
-def test_impossible_speed_is_never_joined() -> None:
-    tracks = {1: still(1, 0, 3), 2: still(2, 3.5, 6, x=60)}
-    assert join(tracks, HOME, {1: "12", 2: "12"}) == {1: 1, 2: 2}
-
-
-def test_one_player_is_never_in_two_places() -> None:
-    tracks = {1: still(1, 0, 3), 2: still(2, 2, 6), 3: still(3, 8, 9)}
-    assert join({1: still(1, 0, 3), 2: still(2, 3, 6)}, HOME, {1: "12", 2: "12"}) == {1: 1, 2: 2}
-    # The third could be either of the first two, so it is neither.
-    assert join(tracks, HOME, {1: "12", 2: "12", 3: "12"}) == {1: 1, 2: 2, 3: 3}
-
-
-def test_players_who_cannot_be_told_apart_stay_separate() -> None:
-    tracks = {1: still(1, 0, 3), 2: still(2, 4, 6)}
-    assert join(tracks, HOME, {1: None, 2: None}) == {1: 1, 2: 2}
-    assert join(tracks, {1: "home", 2: "other"}, {1: "12", 2: "12"}) == {1: 1, 2: 2}

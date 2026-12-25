@@ -182,7 +182,7 @@ def test_from_video_to_replays(world: World, monkeypatch: pytest.MonkeyPatch) ->
 
     used = astra.usage(world.store, world.game)
     assert sum(line.asked for line in used.values()) == asked
-    assert used["plays"].asked == 1 and used["log"].asked == 3 and used["anchors"].asked == 16
+    assert used["plays"].asked == 1 and used["log"].asked == 3 and used["anchors"].asked == 9
 
     # A new roster changes the names, from what is known already.
     before = {step: run.input_hash for (step, chunk), run in world.runs().items() if chunk < 0}
@@ -221,7 +221,7 @@ def test_what_astra_did_not_answer_is_asked_at_the_next_start(world: World) -> N
     assert world.run()
     assert {run.state for run in world.runs().values()} == {"done"}
     assert world.runs()["anchors", 0].error and world.runs()["checks", -1].error
-    assert world.astra.count("Anchors") == 6 + 2  # one of them was tried three times
+    assert world.astra.count("Anchors") == 3 + 2  # one of them was tried three times
     (play,) = world.replays()  # it can be watched
     assert "needs_review" in {e.status for e in play.events}
 
@@ -406,7 +406,7 @@ def test_a_plan_limit_in_the_second_looks_shows_the_plays_first(world: World, qu
 
 def test_a_plan_limit_waits_and_carries_on(world: World, quick: None) -> None:
     world.astra.dead = [(24.0, 70.0)]
-    world.astra.refuse = {3: made.limit(datetime.now(UTC)), 6: made.limit(datetime.now(UTC))}
+    world.astra.refuse = {3: made.limit(datetime.now(UTC)), 5: made.limit(datetime.now(UTC))}
     pages: list[dict[str, Any]] = []
 
     def watch(step: str, chunk: int | None, state: str) -> None:

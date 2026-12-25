@@ -25,8 +25,8 @@ from film.models.codex import LoggedEvent, Scoreboard
 from film.pipeline import db
 from film.pipeline.replay import replay_key, to_replay
 from film.pipeline.runner import CHUNK_S, OVERLAP_S, Context
-from film.vision.identity import join
-from film.vision.looks import SIDES, numbers, sides
+from film.vision.lineup import name_pieces
+from film.vision.looks import SIDES, sides
 from film.vision.track import smooth
 
 Span = tuple[float, float]
@@ -91,7 +91,7 @@ class Whole:
 
 def _carried(before: Tracked, now: Tracked, start: float) -> dict[int, int]:
     """Which track of the chunk before each track goes on from, by where both were in the overlap.
-    Only clear cases: `join` can still put the others together by number."""
+    Only clear cases: `name_pieces` can still put the others together by number."""
 
     def inside(tracked: Tracked) -> dict[int, Any]:
         paths = {
@@ -150,31 +150,28 @@ def _together(
     for _, side, number in players:
         listed[side].add(number)
 
-    def read() -> tuple[dict[int, str], dict[int, str | None]]:
-        side = sides(looks)
-        number = numbers(looks, side, listed or None)
-        return (
-            {i: side.get(str(i), "other") for i in people},
-            {i: number.get(str(i)) for i in people},
-        )
-
     people = {i: path for i, path in people.items() if path}
-    joined = join(people, *read())
-    whole: dict[int, list[Position]] = defaultdict(list)
-    for i, path in people.items():
-        whole[joined[i]] += path
-    names = {str(i): str(first) for i, first in joined.items()}
-    looks = [
-        replace(a, players=[replace(p, id=names.get(p.id, p.id)) for p in a.players]) for a in looks
-    ]
+    by_name = sides(looks)
+    side = {i: by_name.get(str(i), "other") for i in people}
+    number = name_pieces(people, side, looks, listed or None)
+    joined, first = {}, dict[tuple[str, str], int]()
+    whole: dict[int, dict[float, Position]] = defaultdict(dict)
+    for i, path in sorted(people.items(), key=lambda item: item[1][0].t):
+        joined[i] = first.setdefault((side[i], number[i]), i) if i in number else i
+        mine = whole[joined[i]]
+        for p in path:
+            # Two pieces of a player may overlap a little. Where he was seen counts for more.
+            there = mine.get(p.t)
+            if there is None or (p.seen, -p.err_ft) > (there.seen, -there.err_ft):
+                mine[p.t] = p
     people = {
-        i: [replace(p, track=i) for p in smooth(sorted(path, key=_time))]
+        i: [replace(p, track=i) for p in smooth([path[t] for t in sorted(path)])]
         for i, path in whole.items()
     }
-    side, number = read()
     ids_of = {(row[1], row[2]): row[0] for row in players}
     tracks = [
-        Track(i, cast(Side, side[i]), number[i], ids_of.get((side[i], number[i]))) for i in people
+        Track(i, cast(Side, side[i]), number.get(i), ids_of.get((side[i], number.get(i))))
+        for i in people
     ]
     same = {chunk * MANY + track: joined.get(i, i) for (chunk, track), i in ids.items()}
     ball = []
