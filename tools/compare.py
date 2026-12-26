@@ -22,6 +22,7 @@ KINDS = ("pass", "shot", "rebound", "steal", "turnover")
 
 def app_plays(result: dict[str, Any], clip_start: float) -> list[Play]:
     number: dict[int, str | None] = {}
+    games = {int(name.split("/")[1]) for name in result["files"]}  # the tables hold every game
     for name, text in result["files"].items():
         if "/replays/" in name:
             number |= {p["track"]: p["number"] for p in json.loads(text)["players"]}
@@ -33,6 +34,7 @@ def app_plays(result: dict[str, Any], clip_start: float) -> list[Play]:
             "to": number.get(e["to_track"]),
         }
         for e in result["tables"]["events"]
+        if e["game_id"] in games
     ]
 
 
