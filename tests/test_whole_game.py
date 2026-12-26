@@ -28,6 +28,7 @@ from film.pipeline.replay import Replay, browser_key, replay_key
 from film.pipeline.runner import Context, run_game
 from film.pipeline.store import LocalStore
 from film.pipeline.waiting import Again
+from film.vision import moments
 from film.vision.camera import View
 from tests import made_up_game as made
 from tests.made_up_game import FakeAstra, FakeDetector
@@ -171,8 +172,8 @@ def test_from_video_to_replays(world: World, monkeypatch: pytest.MonkeyPatch) ->
     numbers = {track: number for track, (_, number) in who[0].items()}
     assert [numbers[e.track or 0] for e in shots] == ["12", "13"]
     assert world.astra.rims == 2
-    # Up to three events go in one request.
-    assert world.astra.count("Checks") == math.ceil(len(world.astra.looked) / 3)
+    # Several events go in one request.
+    assert world.astra.count("Checks") == math.ceil(len(world.astra.looked) / checks.AT_ONCE)
 
     # A second run finds everything done.
     asked, looked = len(world.astra.asked), len(world.detector.at)
@@ -182,7 +183,7 @@ def test_from_video_to_replays(world: World, monkeypatch: pytest.MonkeyPatch) ->
 
     used = astra.usage(world.store, world.game)
     assert sum(line.asked for line in used.values()) == asked
-    assert used["plays"].asked == 1 and used["log"].asked == 3 and used["anchors"].asked == 9
+    assert used["plays"].asked == 1 and used["log"].asked == 3 and used["anchors"].asked == 3
 
     # A new roster changes the names, from what is known already.
     before = {step: run.input_hash for (step, chunk), run in world.runs().items() if chunk < 0}
@@ -214,14 +215,17 @@ def test_from_video_to_replays(world: World, monkeypatch: pytest.MonkeyPatch) ->
     assert len(world.astra.asked) - before - 3 == others
 
 
-def test_what_astra_did_not_answer_is_asked_at_the_next_start(world: World) -> None:
+def test_what_astra_did_not_answer_is_asked_at_the_next_start(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(moments, "GROUP", 3)  # several requests for a chunk
     world.astra.dead = [(24.0, 70.0)]
-    world.astra.empty = {9}  # the looks from 9 s on
+    world.astra.empty = {12}  # the looks from 12 s on
     world.astra.silent = {"Checks"}
     assert world.run()
     assert {run.state for run in world.runs().values()} == {"done"}
     assert world.runs()["anchors", 0].error and world.runs()["checks", -1].error
-    assert world.astra.count("Anchors") == 3 + 2  # one of them was tried three times
+    assert world.astra.count("Anchors") == 4 + 2  # one of them was tried three times
     (play,) = world.replays()  # it can be watched
     assert "needs_review" in {e.status for e in play.events}
 
@@ -406,7 +410,7 @@ def test_a_plan_limit_in_the_second_looks_shows_the_plays_first(world: World, qu
 
 def test_a_plan_limit_waits_and_carries_on(world: World, quick: None) -> None:
     world.astra.dead = [(24.0, 70.0)]
-    world.astra.refuse = {3: made.limit(datetime.now(UTC)), 5: made.limit(datetime.now(UTC))}
+    world.astra.refuse = {1: made.limit(datetime.now(UTC)), 3: made.limit(datetime.now(UTC))}
     pages: list[dict[str, Any]] = []
 
     def watch(step: str, chunk: int | None, state: str) -> None:

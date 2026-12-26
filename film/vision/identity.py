@@ -82,7 +82,7 @@ class _Link:
     weight: float
 
 
-def _foot_at(points: list[Position], t: float) -> Point | None:
+def foot_at(points: list[Position], t: float) -> Point | None:
     """Where the track's feet are in the picture at t; None when it is not followed then."""
     after = bisect_left(points, t, key=lambda p: p.t)
     if after < len(points) and points[after].t == t:
@@ -175,7 +175,7 @@ def _spans(tracks: _Tracks, marks: list[list[_Mark]], times: list[float]) -> lis
     out = []
     on = {(m.look, m.track): m for look in marks for m in look if m.track is not None}
     for track, points in tracks.points.items():
-        seen = [n for n, t in enumerate(times) if _foot_at(points, t)]
+        seen = [n for n, t in enumerate(times) if foot_at(points, t)]
         spans = [_Span(track, points[0].t, points[-1].t)]
         for before, look in zip([None, *seen], seen, strict=False):
             if before is not None and tracks.moment(track, times[before], times[look]) is not None:
@@ -447,7 +447,7 @@ def pull(
     paths = _Tracks({i: points for i, points in tracks.items() if points})
     marks = []
     for n, look in enumerate(seen):
-        feet = {i: foot for i, points in paths.points.items() if (foot := _foot_at(points, look.t))}
+        feet = {i: foot for i, points in paths.points.items() if (foot := foot_at(points, look.t))}
         marks.append(_place_marks(n, look, feet, look_at, width))
     ids: dict[str, list[_Mark]] = defaultdict(list)
     for mark in (mark for look in marks for mark in look):
@@ -466,7 +466,7 @@ def pull(
     pieces: dict[_Person, list[list[Position]]] = defaultdict(list)
     for track, points in paths.points.items():
         stretches = [span for span in spans if span.track == track]
-        at = [t for t in times if _foot_at(points, t)]
+        at = [t for t in times if foot_at(points, t)]
         marked = any(track in m.near for look in marks for m in look)
         if not marked and len(at) >= SEVERAL and at[-1] - at[0] >= SEVERAL_S:
             continue

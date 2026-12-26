@@ -1,4 +1,4 @@
-"""What Astra's looks say: when to ask for them, one set of ids over all of them, and the side
+"""What Astra's looks say: one set of ids over all of them, and the side
 of each id. identity.py puts the local tracks under these ids, and lineup.py reads the numbers.
 
 The rules for believing a number are ported from ClutchMetrics
@@ -16,9 +16,6 @@ from scipy.optimize import linear_sum_assignment
 
 from film.domain.types import Anchor, AnchorPoint
 
-GROUP = 4  # frames in one request
-STEP_S = 3.0  # lineup.py names as much with this as with twice the looks
-CROWDED_STEP_S = 0.6
 SAME_S = 0.02  # two looks this close in time are at one frame
 
 # Shares of the picture's width. Astra's marks are off by about 11 px at 1708.
@@ -35,25 +32,6 @@ UNSURE = 0.5  # what a mark or a read counts that Astra was not sure of
 
 SIDES = {"light": "home", "dark": "away"}
 MARGIN = 2.0  # times the votes of the runner-up
-
-
-def anchor_times(
-    start_s: float, end_s: float, crowded: list[tuple[float, float]]
-) -> list[list[float]]:
-    """When to ask Astra, start_s <= time < end_s. Each group begins with the last time of the
-    one before."""
-    times = []
-    t = start_s
-    while t < end_s:
-        times.append(round(t, 3))
-        if any(a <= t < b for a, b in crowded):
-            t += CROWDED_STEP_S
-        else:
-            soon = min((a for a, _ in crowded if a > t), default=math.inf)
-            t = max(t + CROWDED_STEP_S, min(t + STEP_S, soon))
-    if len(times) < 2:
-        return [times] if times else []
-    return [times[i : i + GROUP] for i in range(0, len(times) - 1, GROUP - 1)]
 
 
 # --- Votes

@@ -35,7 +35,7 @@ from film.vision.camera import View, solve_marks
 from film.vision.detect import BALL, PEOPLE, Detector, Seen, detect_chunk
 from film.vision.follow import find_again, find_marks, follow, judge
 from film.vision.identity import identify
-from film.vision.looks import anchor_times
+from film.vision.moments import grouped, look_times
 from film.vision.track import follow_people
 from film.vision.video import Image, browser_copy, frames, stills
 
@@ -46,8 +46,6 @@ PAD_S = 5.0  # play may begin this long before the first frame that shows it, an
 COURT_PLACES = 40  # moments of play offered to find_marks, which reads at most 24
 FULL_WIDTH = 1920
 LOG_FPS, LOG_FRAMES, LOG_COLUMNS, LOG_WIDTH = 3.0, 16, 4, 480  # frames are on each sheet
-PILE_S = 0.3  # a pile of players shorter than this is a crossing; two closer than this are one
-MOST_PILED_S = 3.0  # of extra looks in a chunk: each second of them costs about a request
 MARK_TRIES = 2  # for each frame of the court: they are asked one after the other
 TRY_AGAIN = 20  # chunks before Astra is asked again for a court it could not find
 
@@ -238,12 +236,14 @@ def _lost(views: list[View]) -> bool:
 def _anchors(ctx: Context) -> bytes:
     """Astra's looks, one list for each request."""
     seen: list[Seen] = pickle.loads(ctx.read("detect"))
-    piles = _piles(seen)
+    views: list[View] = pickle.loads(ctx.read("camera"))
+    plays: Plays = pickle.loads(ctx.read("plays"))
+    paths = follow_people({s.t: s.people for s in seen}, views)
     groups: list[list[float]] = []
     pictures: dict[float, tuple[float, bytes]] = {}  # by wanted time: the frame's own, and it
     size, scale = (0, 0), 1.0
     for a, b in _live(ctx):
-        wanted = anchor_times(a, b, piles)
+        wanted = grouped(look_times(paths, a, b, plays.size[0]))
         for ask_t, (t, image) in _frames_at(ctx.video, {t for group in wanted for t in group}, b):
             small = shrunk(image, FULL_WIDTH)
             size, scale = (small.shape[1], small.shape[0]), image.shape[1] / small.shape[1]
@@ -293,35 +293,6 @@ def _frames_at(
             return
 
 
-def _piles(seen: list[Seen]) -> list[Span]:
-    """When players hide each other so much that tracks may swap: two pairs at once, each with
-    one mostly behind the other. The longest first, up to MOST_PILED_S."""
-    spans: list[Span] = []
-    for s in seen:
-        boxes = [(b.x1, b.y1, b.x2, b.y2) for b in s.people if b.kind == "player"]
-        if len(boxes) < 3:
-            continue
-        a = np.array(boxes)
-        shared = np.minimum(a[:, None, 2:], a[None, :, 2:]) - np.maximum(
-            a[:, None, :2], a[None, :, :2]
-        )
-        area = (a[:, 2:] - a[:, :2]).prod(1)
-        both = np.maximum(shared, 0).prod(2)
-        hidden = both > 0.6 * np.minimum(area[:, None], area[None])
-        twice = both > 0.8 * np.maximum(area[:, None], area[None])  # one player found twice
-        if np.triu(hidden & ~twice, 1).sum() >= 2:
-            if spans and s.t - spans[-1][1] <= PILE_S:
-                spans[-1] = spans[-1][0], s.t
-            else:
-                spans.append((s.t, s.t))
-    left, out = MOST_PILED_S, []
-    for start, end in sorted(spans, key=lambda one: one[0] - one[1]):
-        if end - start >= PILE_S and left > 0:
-            out.append((start, min(end, start + left)))
-            left -= end - start
-    return sorted(out)
-
-
 def _log(ctx: Context) -> bytes:
     """What Astra says happened, with the times of the frames it names."""
     cells: list[tuple[str, Image]] = []
@@ -369,8 +340,8 @@ STEPS: list[Step] = [
     Step("quick", 1, ("plays", "detect", "camera"), True, _quick, also=_live, partly=("plays",)),
     Step(
         "anchors",
-        2,
-        ("plays", "detect"),
+        3,
+        ("plays", "detect", "camera"),
         True,
         _anchors,
         lane="astra",

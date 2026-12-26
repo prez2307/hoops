@@ -9,7 +9,7 @@ import pytest
 from film.domain.types import Anchor, AnchorPoint, Position
 from film.vision.camera import View, to_pixel
 from film.vision.identity import identify, pull
-from film.vision.looks import _by_id, anchor_times, chain, sides, votes_for, winner
+from film.vision.looks import _by_id, chain, sides, votes_for, winner
 from film.vision.track import follow_people
 from tests.test_track import camera, film
 
@@ -55,20 +55,6 @@ def mark(name: str, side: str = "light", number: str | None = None, sure: bool =
 
 def reads(name: str, side: str, *values: str | None, sure: bool = True) -> list[Anchor]:
     return [Anchor(i * 1.5, [mark(name, side, v, sure)], None) for i, v in enumerate(values)]
-
-
-# --- When to look
-
-
-def test_looks_come_in_fours_that_share_a_frame() -> None:
-    groups = anchor_times(0, 24, [])
-    assert groups == [[0, 3, 6, 9], [9, 12, 15, 18], [18, 21]]
-    assert anchor_times(3, 4, []) == [[3]] and anchor_times(3, 3, []) == []
-
-
-def test_looks_are_closer_together_in_a_crowd() -> None:
-    times = sorted({t for group in anchor_times(0, 6, [(2, 3)]) for t in group})
-    assert times == [0, 2, 2.6, 3.2]
 
 
 # --- One set of ids
