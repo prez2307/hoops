@@ -9,6 +9,7 @@ from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,9 @@ MATCH_S = 0.06  # matching every other frame of 30 a second is enough; the rest 
 KEY_S = 0.5  # how often a frame is matched to the marked ones; between, its points are followed
 CORNERS = 400
 GAP_S = 1.0
+STILL_PX = 1.5  # what is printed on the picture moves less than this from frame to frame
+CELLS = 40  # squares across the picture, when looking for it
+MOST_PRINTED = 0.25  # share of the picture
 UNCHECKED_FT = 4.0  # least error claimed when no paint could be compared, or nothing else vouches
 LOST_S = 5.0
 MIN_PAINT = 2.0  # with less than this on the marked frames, a floor's lines cannot be checked
@@ -95,6 +99,41 @@ def _features(small: Image, width: int, people: list[Box]) -> _Features:
     if looks is None:
         return _Features(np.zeros((0, 2)), np.zeros((0, 128), np.float32))
     return _Features(np.array([p.pt for p in points]) / shrink, np.asarray(looks, np.float32))
+
+
+def _without(features: _Features, boxes: list[Box]) -> _Features:
+    """The points outside the boxes."""
+    x, y = features.px.T
+    out = np.ones(len(x), bool)
+    for box in boxes:
+        out &= ~((box.x1 <= x) & (x <= box.x2) & (box.y1 <= y) & (y <= box.y2))
+    return _Features(features.px[out], features.looks[out])
+
+
+def _printed(frames: list[_Features], size: tuple[int, int]) -> list[Box]:
+    """Where something is printed on the picture, such as the score: what looks the same at the
+    same place while the camera points elsewhere. It matches perfectly from every frame to every
+    other, so left in it outvotes the gym whenever that is blurred or barely shared."""
+    if len(frames) < 3:
+        return []
+    cell = size[0] / CELLS
+    votes = np.zeros((math.ceil(size[1] / cell), CELLS), int)
+    pairs = list(combinations(frames, 2))
+    for one, two in pairs:
+        a, b = _pairs(one, two)
+        still = a[np.linalg.norm(a - b, axis=1) < STILL_PX * px_scale(size)]
+        seen = np.zeros_like(votes)
+        rows, columns = np.minimum(still // cell, [CELLS - 1, len(votes) - 1]).astype(int).T[::-1]
+        seen[rows, columns] = 1
+        votes += seen
+    fixed = 2 * votes >= len(pairs)
+    # When most of the picture stays, it is the camera that does.
+    if fixed.mean() > MOST_PRINTED:
+        return []
+    return [
+        Box((x - 0.5) * cell, (y - 0.5) * cell, (x + 1.5) * cell, (y + 1.5) * cell, 1.0, "printed")
+        for y, x in np.argwhere(fixed).tolist()
+    ]
 
 
 def _pairs(a: _Features, b: _Features) -> tuple[Floats, Floats]:
@@ -233,17 +272,22 @@ def _agreeing(shots: dict[float, _Shot]) -> tuple[dict[float, Marks], set[float]
 
 
 def find_marks(
-    video: Path, times: list[float], read: Read, court: Court | None = None
+    video: Path,
+    times: list[float],
+    read: Read,
+    court: Court | None = None,
+    both_ends: bool = True,
 ) -> dict[float, Marks]:
     """Court marks in a few sharp frames, each agreeing with another; empty when none do.
 
     `times` are places to look, spread over the game: 24 or more, so that a first eight that miss
-    one end can be followed by others. Each frame read is the sharpest just after its time.
+    one end can be followed by others. Without `both_ends` two that agree are enough. Each frame read is the sharpest just after its time.
     """
     left = sorted(set(times))
     shots: dict[float, _Shot] = {}
     joined: dict[float, Marks] = {}
     backed: set[float] = set()
+    size = (0, 0)
     for _ in range(ROUNDS):
         if not left:
             break
@@ -255,22 +299,29 @@ def find_marks(
             if sharp is None or sharp[0] in shots:
                 continue
             height, width = sharp[1].shape[:2]
+            size = (width, height)
             marks = _ask(sharp[1], read)
             if marks:
                 gray = _small(sharp[1])
                 features = _features(gray, width, [])
-                shots[sharp[0]] = _Shot((width, height), gray, features, marks)
-        joined, backed = _agreeing(shots)
-        seen = [
-            sum(any(n.startswith(e) for n in joined[t]) for t in backed) for e in ("left", "right")
-        ]
-        if min(seen) >= 2:
+                shots[sharp[0]] = _Shot(size, gray, features, marks)
+        printed = _printed([shot.features for shot in shots.values()], size) if shots else []
+        joined, backed = _agreeing(
+            {t: replace(s, features=_without(s.features, printed)) for t, s in shots.items()}
+        )
+        if both_ends:
+            enough = all(
+                sum(any(n.startswith(end) for n in joined[t]) for t in backed) >= 2
+                for end in ("left", "right")
+            )
+        else:
+            enough = len(backed) >= 2
+        if enough:
             break
     if not backed:
         return {}
     joined = {t: marks for t, marks in joined.items() if t in backed}
     # A first solve says which painted lines are where, and the lines are sharper than a reading.
-    size = shots[next(iter(joined))].size
     _, views = solve_marks(joined, size, court or Court())
     return {
         t: to_crossings(marks, views[t], shots[t].gray) if math.isfinite(views[t].f) else marks
@@ -490,11 +541,14 @@ def follow(
     `marked` comes from `judge`; without it no view claims less than 4 ft.
     `people` gives the boxes at a frame's time, only for times in this stretch.
     """
-    anchors = []
-    for t, view in marked.items():
-        shot = _marked_frame(video, t) if view.ok else None
-        if shot:
-            anchors.append(_anchor(view, shot[1]))
+    shots = {t: shot for t in marked if (shot := _marked_frame(video, t))}
+    size = next((view.lens.size for view in marked.values()), (0, 0))
+    printed = _printed([features for _, features in shots.values()], size)
+    anchors = [
+        _anchor(view, _without(shots[t][1], printed))
+        for t, view in marked.items()
+        if view.ok and t in shots
+    ]
     usual = float(np.median([anchor.view.paint for anchor in anchors])) if anchors else 0.0
     times: list[float] = []
     found: list[View | None] = []
@@ -520,7 +574,7 @@ def follow(
         if key and t - key.view.t < KEY_S and (glided := _glide(key, small, t)):
             last = found[-1] = glided
             continue
-        boxes = people(t)
+        boxes = people(t) + printed
         features = _features(small, image.shape[1], boxes)
         key = None
         near = anchors
@@ -608,11 +662,12 @@ def _settle(
 def find_again(video: Path, views: list[View], read: Read, people: People) -> list[View]:
     """Tries to find the court afresh wherever it was lost for 5 s or more.
 
-    The camera may have been moved, and more than once, so whatever is still lost is tried
-    again for as long as each try finds something.
+    Only after the last view that is ok: where the old marks fit again later, the camera was not
+    moved, and reading marks afresh would say nothing new. It may have been moved more than once,
+    so whatever is still lost is tried again for as long as each try finds something.
     """
     out = list(views)
-    at = 0
+    at = next((i for i in range(len(out), 0, -1) if out[i - 1].ok), 0)
     while at < len(out):
         end = at
         while end < len(out) and not out[end].ok:
@@ -623,7 +678,7 @@ def find_again(video: Path, views: list[View], read: Read, people: People) -> li
         start_s, last_s = out[at].t, out[end - 1].t
         spread = np.linspace(start_s, last_s, 2 * READS * ROUNDS + 1)[1::2]
         court = out[at].lens.court
-        found = find_marks(video, list(spread), read, court)
+        found = find_marks(video, list(spread), read, court, both_ends=False)
         marks = {t: m for t, m in found.items() if t <= last_s}
         marked: dict[float, View] = {}
         if marks:

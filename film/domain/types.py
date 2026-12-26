@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 Side = Literal["home", "away", "ref", "other"]
-BoxKind = Literal["player", "referee", "ball", "number", "rim"]
+BoxKind = Literal["player", "referee", "ball", "number", "rim", "printed"]
 BallState = Literal["held", "dribble", "pass", "shot", "loose", "unknown"]
 EventType = Literal["pass", "steal", "shot", "rebound", "turnover", "whistle"]
 EventResult = Literal["make", "miss"]

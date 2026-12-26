@@ -141,6 +141,41 @@ def test_a_scoreboard_on_the_picture_is_not_a_match(cam_video: CamVideo, tmp_pat
     assert [view.ok for view in views] == [True] * 10 + [False] * 10
 
 
+def test_a_scoreboard_on_the_picture_does_not_hide_the_court(tmp_path: Path) -> None:
+    video = film(tmp_path, SWEEP, lambda t: HOME, printed=texture(200, 90, 5))
+    asked = 0
+
+    def read(image: Image) -> Reading:
+        nonlocal asked
+        asked += 1
+        return video.read(image)
+
+    marks = find_marks(video.path, SPREAD, read)
+    assert (asked, len(marks)) == (8, 8)
+    views = follow(
+        video.path,
+        judge(video.path, solve_marks(marks, SMALL, Court())[1]),
+        video.people,
+        0.0,
+        SWEEP,
+    )
+    assert all(view.ok for view in views)
+    assert max(floor_miss(view, video.near(view.t)) for view in views) < 1.5
+
+
+def test_a_court_seen_again_later_is_not_looked_for(
+    cam_video_that_jumps: CamVideo, jump_views: list[View]
+) -> None:
+    """The camera cannot have been moved when the old marks fit again."""
+    lost = [replace(v, ok=False) if v.t < 6 else v for v in jump_views if v.t < 6.5]
+
+    def read(image: Image) -> Reading:
+        raise AssertionError("asked")
+
+    video = cam_video_that_jumps
+    assert find_again(video.path, lost, read, video.people) == lost
+
+
 def test_short_gaps_are_filled_and_long_ones_are_not(
     cam_video: CamVideo, cam_marked: dict[float, View]
 ) -> None:

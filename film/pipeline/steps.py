@@ -333,9 +333,9 @@ def _quick(ctx: Context) -> bytes:
 STEPS: list[Step] = [
     Step("prepare", 1, (), False, _prepare, lane="copy"),
     Step("plays", 1, (), False, _plays, lane="astra", also=lambda _: prompts.PLAYS),
-    Step("court", 1, ("plays",), False, _court, lane="astra", also=lambda _: prompts.court(0, 0)),
+    Step("court", 2, ("plays",), False, _court, lane="astra", also=lambda _: prompts.court(0, 0)),
     Step("detect", 2, ("plays",), True, _detect, lane="detect", also=_live, partly=("plays",)),
-    Step("camera", 2, ("plays", "court", "detect"), True, _camera, also=_live, partly=("plays",)),
+    Step("camera", 3, ("plays", "court", "detect"), True, _camera, also=_live, partly=("plays",)),
     # Nothing needs it, so the possessions never wait for it.
     Step("quick", 1, ("plays", "detect", "camera"), True, _quick, also=_live, partly=("plays",)),
     Step(

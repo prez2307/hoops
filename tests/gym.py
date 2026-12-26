@@ -238,10 +238,12 @@ def film(
     fps: int = 10,
     floor: Image | None = None,
     on_arc: int = 0,
+    printed: Image | None = None,
 ) -> CamVideo:
     """The camera sweeps from one end to the other and back, with players in the way.
 
-    `on_arc` more of them stand on each three-point line, moving a few feet along it.
+    `on_arc` more of them stand on each three-point line, moving a few feet along it. `printed` is
+    drawn on every picture in the bottom left corner, like the score in a broadcast.
     """
     times = [i / fps for i in range(round(seconds * fps))]
     truth: dict[float, View] = {}
@@ -268,6 +270,8 @@ def film(
             colour = (40 * i % 255, 200, 30 * i)
             cv2.rectangle(picture, (int(x1), int(y1)), (int(x2), int(y2)), colour, -1)
             boxes[t].append(Box(x1, y1, x2, y2, 0.9, "player"))
+        if printed is not None:
+            picture[-10 - printed.shape[0] : -10, 10 : 10 + printed.shape[1]] = printed
         pictures.append(picture)
     path = write(folder / "game.mp4", times, lambda i: pictures[i])
 
