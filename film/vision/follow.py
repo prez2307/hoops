@@ -53,6 +53,7 @@ AGREE_PX = 4.0
 CHECK_S = 0.5  # how often painted lines are compared
 MATCH_S = 0.06  # matching every other frame of 30 a second is enough; the rest are smoothed in
 KEY_S = 0.5  # how often a frame is matched to the marked ones; between, its points are followed
+CARRY_S = 5.0  # how long the court is carried from frame to frame with no marked frame in sight
 CORNERS = 400
 GAP_S = 1.0
 STILL_PX = 1.5  # what is printed on the picture moves less than this from frame to frame
@@ -555,6 +556,10 @@ def follow(
     checks: list[tuple[float, float]] = []  # time, feet the painted lines are off
     last: View | None = None
     key: _Key | None = None
+    prior: tuple[View, Image] | None = None  # the last frame tried, if its view was found
+    matched = -math.inf  # when a marked frame last fitted
+    guessed: list[int] = []  # frames since the court was first carried, until a check proves them
+    alone: list[int] = []  # carried frames that were never proven
     tried = searched = checked = -math.inf
     court = next((view.lens.court for view in marked.values()), Court())
     lens = Lens(np.full(3, math.nan), 0.0, (0, 0), court)
@@ -573,6 +578,9 @@ def follow(
         small = _small(image)
         if key and t - key.view.t < KEY_S and (glided := _glide(key, small, t)):
             last = found[-1] = glided
+            prior = glided, small
+            if guessed:
+                guessed.append(len(found) - 1)
             continue
         boxes = people(t) + printed
         features = _features(small, image.shape[1], boxes)
@@ -592,9 +600,26 @@ def follow(
             if got:
                 break
         if not got:
+            # In a fast swing past midcourt no marked frame shows the same wall, or all is blurred.
+            # The frame just before still does.
+            if prior and t - matched < CARRY_S:
+                view, small_prior = prior
+                key = _key(view, small_prior, people(view.t) + printed)
+                carried = _glide(key, small, t) if key else None
+                if carried:
+                    prior = carried, small
+                    last = found[-1] = carried
+                    guessed.append(len(found) - 1)
+                    continue
+            prior = None
+            alone += guessed
+            guessed = []
             continue
         view, agree = got
         last = found[-1] = view
+        prior, matched = (view, small), t
+        if guessed:
+            guessed.append(len(found) - 1)
         key = _key(view, small, boxes)
         if t - checked >= CHECK_S:
             checked = t
@@ -602,10 +627,16 @@ def follow(
             if paint:
                 miss = paint[0] if paint[1] >= SAME_PAINT * usual else math.inf
                 checks.append((t, miss))
-                # Where no marked frame looks, a checked view serves as one more.
-                fresh = _apart(anchor.view, view) > 0.3 and agree >= 1.5 * MIN_AGREE
-                if fresh and miss < OK_FT / 2:
-                    anchors.append(_anchor(view, features))
+                if agree >= 1.5 * MIN_AGREE and miss < OK_FT / 2:
+                    guessed = []
+                    # Where no marked frame looks, a checked view serves as one more.
+                    if _apart(anchor.view, view) > 0.3:
+                        anchors.append(_anchor(view, features))
+    # Until a marked frame clearly fits again the camera may have been moved on the way.
+    for i in alone + guessed:
+        guess = found[i]
+        assert guess is not None
+        guess.err_ft = max(guess.err_ft, UNCHECKED_FT)
     if anchors:
         lens = anchors[0].view.lens
     return _settle(times, found, tried, checks, lens)

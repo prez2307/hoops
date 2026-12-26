@@ -163,6 +163,31 @@ def test_a_scoreboard_on_the_picture_does_not_hide_the_court(tmp_path: Path) -> 
     assert max(floor_miss(view, video.near(view.t)) for view in views) < 1.5
 
 
+def test_a_fast_break_is_followed_past_midcourt(tmp_path: Path) -> None:
+    """Zoomed in, so that neither marked frame shows any of the middle, and blurred."""
+    video = film(tmp_path, 3.5, lambda t: HOME, fps=30, zoom=1.8, blurred=True)
+    marked = {t: replace(video.near(t), t=t, err_ft=0.2, paint=8.0) for t in (0.0, 0.1, 3.4)}
+    views = follow(video.path, marked, video.people, 0.0, 3.5)
+    assert sum(view.ok for view in views) > 0.97 * len(views)
+    for view in views:
+        assert not view.ok or floor_miss(view, video.near(view.t)) < max(2 * view.err_ft, 1.5)
+
+
+@pytest.mark.parametrize("ends", [(0.0, 0.1), (0.0, 0.1, 3.4)])
+def test_a_tripod_nudged_during_a_fast_break_is_not_trusted(
+    tmp_path: Path, ends: tuple[float, ...]
+) -> None:
+    """Whether or not the far end was marked before, from where the camera stood then."""
+    still = film(tmp_path, 3.5, lambda t: HOME, fps=30, zoom=1.8, blurred=True)
+    marked = {t: replace(still.near(t), t=t, err_ft=0.2, paint=8.0) for t in ends}
+    nudged = HOME + [4.0, 0.0, 0.0]
+    moved = film(
+        tmp_path, 3.5, lambda t: HOME if t < 1.8 else nudged, fps=30, zoom=1.8, blurred=True
+    )
+    for view in follow(moved.path, marked, moved.people, 0.0, 3.5):
+        assert not view.ok or floor_miss(view, moved.near(view.t)) < max(2 * view.err_ft, 1.5)
+
+
 def test_a_court_seen_again_later_is_not_looked_for(
     cam_video_that_jumps: CamVideo, jump_views: list[View]
 ) -> None:
@@ -182,12 +207,13 @@ def test_short_gaps_are_filled_and_long_ones_are_not(
     everything = [Box(0, 0, *SMALL, 0.9, "player")]
 
     def people(t: float) -> list[Box]:
-        hidden = 1.0 <= t < 1.6 or 4.0 <= t < 5.5
+        hidden = 1.0 <= t < 1.6 or 4.0 <= t < 6.2
         return everything if hidden else cam_video.people(t)
 
     views = follow(cam_video.path, cam_marked, people, 0.0, 7.0)
-    assert all(view.ok for view in views if view.t < 4.0 or view.t >= 5.5)
-    assert not any(view.ok for view in views if 4.0 <= view.t < 5.5)
+    assert all(view.ok for view in views if view.t < 4.0 or view.t >= 6.2)
+    # The frame before is followed for half a second more.
+    assert not any(view.ok for view in views if 4.6 <= view.t < 6.2)
     filled = [view for view in views if 1.0 <= view.t < 1.6]
     assert all(floor_miss(view, cam_video.near(view.t)) < 4 * view.err_ft for view in filled)
 

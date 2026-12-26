@@ -239,11 +239,14 @@ def film(
     floor: Image | None = None,
     on_arc: int = 0,
     printed: Image | None = None,
+    zoom: float = 1.0,
+    blurred: bool = False,
 ) -> CamVideo:
     """The camera sweeps from one end to the other and back, with players in the way.
 
     `on_arc` more of them stand on each three-point line, moving a few feet along it. `printed` is
-    drawn on every picture in the bottom left corner, like the score in a broadcast.
+    drawn on every picture in the bottom left corner, like the score in a broadcast. `blurred`
+    smears each picture as far as the camera turns in half a frame.
     """
     times = [i / fps for i in range(round(seconds * fps))]
     truth: dict[float, View] = {}
@@ -252,7 +255,7 @@ def film(
     for t in times:
         where = position(t)
         x = 42 - 26 * math.cos(2 * math.pi * t / SWEEP)
-        f = SMALL[0] * (0.95 + 0.1 * math.sin(t))
+        f = zoom * SMALL[0] * (0.95 + 0.1 * math.sin(t))
         view = View(t, Lens(where, 0.0, SMALL), f, look(where, (x, 24.0, 3.0)), True, 0.0)
         truth[t] = view
         picture = photograph(where, f, view.rot, floor)
@@ -272,6 +275,10 @@ def film(
             boxes[t].append(Box(x1, y1, x2, y2, 0.9, "player"))
         if printed is not None:
             picture[-10 - printed.shape[0] : -10, 10 : 10 + printed.shape[1]] = printed
+        if blurred:
+            speed = 26 * 2 * math.pi / SWEEP * abs(math.sin(2 * math.pi * t / SWEEP))  # ft/s
+            smear = round(speed / math.dist(where[:2], (x, 24.0)) * f / fps / 2)
+            picture = np.asarray(cv2.blur(picture, (max(1, smear), 1)), np.uint8)
         pictures.append(picture)
     path = write(folder / "game.mp4", times, lambda i: pictures[i])
 
