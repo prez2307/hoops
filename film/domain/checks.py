@@ -12,6 +12,7 @@ SURE = 0.6  # confidence below this is doubtful
 _AGREED = 0.15
 _MATCH_S = 1.5
 _LINE_FT = 3.0
+_STOP_S = 30.0  # the longest a whistle keeps the rules quiet, should Astra miss the restart
 _AGAIN_S = 3.0  # within this, a pass back would have been noticed
 _COURT = Court()
 
@@ -86,6 +87,17 @@ def _merge(rule: Event, logged: Event) -> Event:
     )
 
 
+def _stops(logged: list[Event]) -> list[tuple[float, float]]:
+    """From each clear whistle to the next thing Astra saw. The referee carries the ball then, and
+    to the rules that looks like shots, rebounds and steals of whoever stands beside him."""
+    rows = sorted(logged, key=lambda e: e.t)
+    return [
+        (e.t, min([e.t + _STOP_S, *(n.t for n in rows[i + 1 :] if n.type != "whistle")]))
+        for i, e in enumerate(rows)
+        if e.type == "whistle" and e.confidence >= SURE
+    ]
+
+
 def reconcile(rules: list[Event], logged: list[Event]) -> list[Event]:
     """Join the two logs one to one, the same team first, then nearest in time. The rules keep time and place."""
     pairs = sorted(
@@ -102,7 +114,12 @@ def reconcile(rules: list[Event], logged: list[Event]) -> list[Event]:
     def alone(e: Event) -> Event:
         return e if e.status == "fixed" else replace(e, confidence=min(e.confidence, WEAK))
 
-    out = [_merge(r, logged[match[i]]) if i in match else alone(r) for i, r in enumerate(rules)]
+    stops = _stops(logged)
+    out = [
+        _merge(r, logged[match[i]]) if i in match else alone(r)
+        for i, r in enumerate(rules)
+        if i in match or r.status == "fixed" or not any(a < r.t < b for a, b in stops)
+    ]
     free = max((e.id for e in rules), default=0)
     for j, g in enumerate(logged):
         if j not in match.values():

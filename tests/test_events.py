@@ -561,3 +561,29 @@ def test_two_looks_at_one_pass_leave_one_pass() -> None:
     assert left(pass_(1, 1, 1, None), pass_(1.4, 2, 1, None)) == [1, 2]
     assert left(pass_(1, 1, 1, 2), pass_(9, 2, 1, 2)) == [1, 2]
     assert left(pass_(1, 1, 1, 2, "fixed"), pass_(1.4, 2, 1, 2, "fixed")) == [1, 2]
+
+
+def test_nothing_counts_between_a_whistle_and_the_restart() -> None:
+    whistle = ev(10, "whistle", "other", i=1, track=None)
+    throw_in = ev(28, "pass", i=2)
+    rules = [
+        ev(9, "steal", i=1),
+        ev(21, i=2),
+        ev(25, "rebound", i=3),
+        ev(28.5, "pass", i=4),
+        ev(31, "steal", i=5),
+    ]
+
+    def times(logged: list[Event], rules: list[Event] = rules) -> list[float]:
+        return [e.t for e in reconcile(rules, logged) if e.type != "whistle"]
+
+    assert times([whistle, throw_in]) == [9, 28.5, 31]
+    # A second whistle is not a restart, and a free throw that Astra saw too is one.
+    assert times([whistle, ev(20, "whistle", "other", i=3), throw_in]) == [9, 28.5, 31]
+    assert times([whistle, ev(21.4, i=3), throw_in]) == [9, 21, 25, 28.5, 31]
+    # Not a clear whistle, no whistle, and what the owner set.
+    assert times([replace(whistle, confidence=0.4), throw_in]) == [9, 21, 25, 28.5, 31]
+    assert times([throw_in]) == [9, 21, 25, 28.5, 31]
+    assert times([whistle, throw_in], [replace(rules[1], status="fixed")]) == [21, 28]
+    # Astra saw no restart: quiet for a while, not for good.
+    assert times([whistle], [ev(39, i=1), ev(41, i=2)]) == [41]
