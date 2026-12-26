@@ -41,7 +41,7 @@ the exception.
 
 ## How it is put together
 
-- `film/domain`: the court, the types, and the rules for events and possessions. No input or output.
+- `film/domain`: the court, the types, and the rules for second looks and possessions. No input or output.
 - `film/vision`: from pictures to positions on the court.
 - `film/models`: the questions to Astra (`prompts.py`) and the way to Codex.
 - `film/pipeline`: the steps of a game (`steps.py`, `whole.py`, `checks.py`) and what runs them

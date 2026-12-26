@@ -6,7 +6,7 @@ const player = (track: number, number: string | null, side: 'home' | 'away') => 
 const players: Replay['players'] = [player(1, '23', 'home'), player(2, null, 'home'), player(3, '12', 'away'), player(4, '12', 'home')]
 const event = (more: Partial<PlayEvent>): PlayEvent => ({
   id: 1, t: 0, type: 'shot', side: 'home', track: 1, result: 'make', value: 2,
-  x: null, y: null, to_track: null, confidence: 1, status: 'auto', ...more,
+  x: null, y: null, to_track: null, number: null, to_number: null, confidence: 1, status: 'auto', ...more,
 })
 
 test('events read the way a coach says them', () => {
@@ -21,6 +21,11 @@ test('events read the way a coach says them', () => {
 test('what is not known is said, not guessed', () => {
   expect(say(event({ track: null, result: null, value: null }), players)).toBe("A light-shirt player shoots. We can't tell if it went in")
   expect(say(event({ value: null }), players)).toBe('#23 makes a shot')
+})
+
+test('the shirt Astra read counts, with a circle or without', () => {
+  expect(say(event({ track: null, number: '30' }), players)).toBe('#30 makes a 2-pointer')
+  expect(say(event({ type: 'pass', track: 2, number: '5', to_number: '12' }), players)).toBe('#5 passes to Light #12')
 })
 
 test('the same number on both teams is told apart', () => {

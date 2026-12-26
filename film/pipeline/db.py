@@ -28,7 +28,10 @@ from film.domain import types as domain
 MIGRATIONS = Path(__file__).parent / "migrations"
 MATCH_S = 1.5  # how far apart in time a rerun's event may be and still be the one that was fixed
 # What the owner may change on an event.
-FIXABLE = ("t", "type", "side", "track", "result", "value", "x", "y", "to_track")
+FIXABLE = (
+    *("t", "type", "side", "track", "number", "result", "value", "x", "y"),
+    *("to_track", "to_number"),
+)
 
 
 class Base(DeclarativeBase):
@@ -132,6 +135,9 @@ class Event(GameRow):
     x: Mapped[float | None]
     y: Mapped[float | None]
     to_track: Mapped[int | None]
+    # The shirts Astra read, for when no track carries that number. Empty: the track's own.
+    number: Mapped[str | None]
+    to_number: Mapped[str | None]
     confidence: Mapped[float | None]
     status: Mapped[str] = mapped_column(default="auto")
     # A fixed event the last rerun did not find again, put back from the fix.
@@ -212,6 +218,8 @@ def load_events(session: Session, game_id: int) -> list[domain.Event]:
             to_track=e.to_track,
             confidence=e.confidence or 0.0,
             status=cast(domain.EventStatus, e.status),
+            number=e.number,
+            to_number=e.to_number,
         )
         for e in session.scalars(rows.order_by(Event.t, Event.id))
     ]

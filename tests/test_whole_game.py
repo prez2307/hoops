@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from film import __main__ as command
 from film.api.app import create_app
+from film.domain.types import Position, Track
 from film.models import codex, prompts
 from film.pipeline import astra, checks, db, runner, steps, waiting, whole
 from film.pipeline import quick as pipeline_quick
@@ -213,6 +214,26 @@ def test_from_video_to_replays(world: World, monkeypatch: pytest.MonkeyPatch) ->
     assert world.astra.count("PlayLog") == before + 3
     assert len(world.detector.at) == looked
     assert len(world.astra.asked) - before - 3 == others
+
+
+def test_what_astra_is_sure_of_is_shown_as_it_wrote_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nobody's circle carries 30.
+    monkeypatch.setattr(
+        made, "LOG", [(*e[:3], "30", *e[4:]) if e[1] == "steal" else e for e in made.LOG]
+    )
+    world.astra.sure = True
+    world.run()
+    assert world.astra.count("Checks") == 0
+    events = [e for play in world.replays() for e in play.events]
+    assert [(e.type, e.number, e.to_number, e.result, e.value) for e in events] == [
+        (kind, player, to, result, value) for _, kind, _, player, to, result, value in made.LOG
+    ]
+    assert {e.status for e in events} == {"auto"}
+    assert [e.type for e in events if e.track is None] == ["steal"]
+    shot = next(e for e in events if e.type == "shot")
+    assert math.dist((shot.x or 0, shot.y or 0), made.feet("12", 22.0)) < 1.5
 
 
 def test_what_astra_did_not_answer_is_asked_at_the_next_start(
@@ -639,6 +660,27 @@ def said(t: float, kind: str, player: str | None = None) -> whole.Logged:
     facts = {"to_player": None, "result": None, "value": None, "sure": True}
     row = {"frame": 0, "type": kind, "team": "light", "player": player, **facts}
     return whole.Logged(t, codex.LoggedEvent.model_validate(row))
+
+
+def test_a_shirt_astra_was_not_sure_of_must_be_one_the_team_wears() -> None:
+    def spot(track: int, t: float) -> Position:
+        return Position(t, track, 20, 20, 1, True, True, None)
+
+    tracks = [Track(i, "home", n, None) for i, n in ((1, "5"), (2, "7"), (3, "7"))]
+    people = {i: [spot(i, 10.0)] for i in (1, 2, 3)}
+
+    def read(number: str, sure: bool, t: float = 10.0) -> tuple[str | None, int | None]:
+        one = said(t, "steal", number)
+        one = replace(one, event=one.event.model_copy(update={"sure": sure}))
+        event = whole._from_log(one, tracks, people)
+        return event.number, event.track
+
+    assert read("5", True) == read("5", False) == ("5", 1)
+    assert read("35", True) == ("35", None)
+    assert read("35", False) == (None, None)
+    # Two circles carry it, or its circle is not there at the time.
+    assert read("7", True) == ("7", None)
+    assert read("5", True, t=20.0) == ("5", None)
 
 
 def test_an_event_at_a_chunk_edge_counts_once() -> None:

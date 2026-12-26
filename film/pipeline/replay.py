@@ -62,6 +62,9 @@ class ReplayEvent(BaseModel):
     x: float | None
     y: float | None
     to_track: int | None
+    # The shirts Astra read. When null, the player's own number counts.
+    number: str | None
+    to_number: str | None
     confidence: float | None
     status: EventStatus
 

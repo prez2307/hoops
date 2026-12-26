@@ -54,7 +54,7 @@ export function Review({ game, onSaved }: { game: Game; onSaved: () => void }) {
 
 function ask(event: EventToCheck): string {
   if (event.type !== 'shot') return 'What happened here?'
-  if (event.track === null) return 'Who took this shot?'
+  if (event.track === null && event.number === null) return 'Who took this shot?'
   if (event.result === null) return 'Did this shot go in?'
   return 'Did we get this shot right?'
 }

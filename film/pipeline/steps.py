@@ -361,7 +361,7 @@ STEPS: list[Step] = [
         partly=("plays",),
     ),
     Step("track", 3, ("detect", "camera", "anchors"), True, _track),
-    Step("game", 3, ("plays", "track", "log"), False, game, also=roster),
-    Step("checks", 2, ("game", "camera"), False, checks, lane="astra", also=check_words),
-    Step("replay", 1, ("plays", "game", "checks"), False, replay),
+    Step("game", 4, ("plays", "track", "log"), False, game, also=roster),
+    Step("checks", 3, ("game", "camera"), False, checks, lane="astra", also=check_words),
+    Step("replay", 2, ("plays", "game", "checks"), False, replay),
 ]

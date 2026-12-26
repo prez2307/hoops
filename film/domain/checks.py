@@ -1,20 +1,13 @@
-"""Joins the two event logs, picks what needs a second look, and applies its answer."""
+"""Picks what of Astra's log needs a second look, and applies its answer."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from film.domain.court import Court, End, shot_value
-from film.domain.events import WEAK
 from film.domain.types import Event, EventResult, EventType, Side, Track
 
 SURE = 0.6  # confidence below this is doubtful
-_AGREED = 0.15
-_MATCH_S = 1.5
-_LINE_FT = 3.0
-_STOP_S = 30.0  # the longest a whistle keeps the rules quiet, should Astra miss the restart
 _AGAIN_S = 3.0  # within this, a pass back would have been noticed
-_COURT = Court()
 
 
 @dataclass(frozen=True)
@@ -32,102 +25,6 @@ def _other_team(a: Side, b: Side) -> bool:
     return {a, b} == {"home", "away"}
 
 
-def _fits(a: Event, b: Event) -> bool:
-    # "other" is a side the rules (or Astra) could not tell. The teams shoot at opposite ends, so
-    # two shots this close in time are one, whoever each log says took it.
-    return a.type == b.type and (
-        a.type == "shot" or a.side == b.side or "other" in (a.side, b.side)
-    )
-
-
-def _merge(rule: Event, logged: Event) -> Event:
-    if rule.status == "fixed":
-        return rule
-    if logged.status == "fixed":
-        return replace(logged, id=rule.id)
-    if _other_team(rule.side, logged.side):
-        # Astra saw the shirt; the rules only know a track, which may be on the wrong player. The
-        # rules stay when Astra was not sure either. Both ways it is worth a second look.
-        if logged.confidence <= WEAK:
-            return replace(rule, confidence=WEAK)
-        rule = replace(rule, side=logged.side, track=logged.track, x=None, y=None)
-        return replace(
-            rule,
-            result=rule.result or logged.result,
-            value=logged.value or rule.value,
-            confidence=WEAK,
-        )
-    differ = any(
-        a is not None and b is not None and a != b
-        for a, b in (
-            (rule.track, logged.track),
-            (rule.result, logged.result),
-            (rule.value, logged.value),
-            (rule.to_track, logged.to_track),
-        )
-    )
-    # Something only Astra could say has one source, not two.
-    one_sided = any(
-        a is None and b is not None
-        for a, b in (
-            (rule.track, logged.track),
-            (rule.result, logged.result),
-            (rule.to_track, logged.to_track),
-        )
-    )
-    confidence = min(1.0, rule.confidence + _AGREED)
-    return replace(
-        rule,
-        side=logged.side if rule.side == "other" else rule.side,
-        track=logged.track if rule.track is None else rule.track,
-        to_track=logged.to_track if rule.to_track is None else rule.to_track,
-        result=logged.result if rule.result is None else rule.result,
-        value=logged.value if rule.value is None else rule.value,
-        confidence=WEAK if differ or one_sided else confidence,
-    )
-
-
-def _stops(logged: list[Event]) -> list[tuple[float, float]]:
-    """From each clear whistle to the next thing Astra saw. The referee carries the ball then, and
-    to the rules that looks like shots, rebounds and steals of whoever stands beside him."""
-    rows = sorted(logged, key=lambda e: e.t)
-    return [
-        (e.t, min([e.t + _STOP_S, *(n.t for n in rows[i + 1 :] if n.type != "whistle")]))
-        for i, e in enumerate(rows)
-        if e.type == "whistle" and e.confidence >= SURE
-    ]
-
-
-def reconcile(rules: list[Event], logged: list[Event]) -> list[Event]:
-    """Join the two logs one to one, the same team first, then nearest in time. The rules keep time and place."""
-    pairs = sorted(
-        (_other_team(r.side, g.side), abs(r.t - g.t), i, j)
-        for i, r in enumerate(rules)
-        for j, g in enumerate(logged)
-        if _fits(r, g) and abs(r.t - g.t) <= _MATCH_S
-    )
-    match: dict[int, int] = {}
-    for _, _, i, j in pairs:
-        if i not in match and j not in match.values():
-            match[i] = j
-
-    def alone(e: Event) -> Event:
-        return e if e.status == "fixed" else replace(e, confidence=min(e.confidence, WEAK))
-
-    stops = _stops(logged)
-    out = [
-        _merge(r, logged[match[i]]) if i in match else alone(r)
-        for i, r in enumerate(rules)
-        if i in match or r.status == "fixed" or not any(a < r.t < b for a, b in stops)
-    ]
-    free = max((e.id for e in rules), default=0)
-    for j, g in enumerate(logged):
-        if j not in match.values():
-            free += 1
-            out.append(replace(alone(g), id=free))
-    return sorted(out, key=lambda e: e.t)
-
-
 _QUESTIONS: dict[EventType, str] = {
     "pass": "Who passed to whom?",
     "steal": "Was it a steal, and by whom?",
@@ -139,20 +36,23 @@ _QUESTIONS: dict[EventType, str] = {
 
 
 def doubtful(event: Event) -> str | None:
-    """The question for a second look, or None. Each event gets one look."""
+    """The question for a second look, or None. Each event gets one look, and only where Astra was
+    not sure or left something out: of what it was sure of, a second look spoils more than it
+    mends."""
     if event.status != "auto":
         return None
-    if event.type == "shot":
-        if event.track is None:
-            return "Who shot the ball?"
-        if event.result is None:
-            return "Did the shot go in?"
-        if event.value != 1 and event.x is not None and event.y is not None:
-            # The event does not say which basket; the nearer one, short of a heave.
-            end: End = "left" if event.x < _COURT.length / 2 else "right"
-            if abs(shot_value(event.x, event.y, end)[1]) <= _LINE_FT:
-                return "Was it a two or a three?"
-    return _QUESTIONS[event.type] if event.confidence < SURE else None
+    missing = (
+        (event.type != "whistle" and event.number is None)
+        or (event.type == "pass" and event.to_number is None)
+        or (event.type == "shot" and None in (event.result, event.value))
+    )
+    return _QUESTIONS[event.type] if missing or event.confidence < SURE else None
+
+
+def _shirt(now: Track, side: Side, track: int | None, number: str | None) -> str | None:
+    """The number of the player a second look points at. When nobody could read it on his circle,
+    the one Astra wrote down stays, unless it belongs to somebody else who was there."""
+    return now.number or (number if now.side == side and track in (None, now.id) else None)
 
 
 def apply_check(
@@ -172,13 +72,23 @@ def apply_check(
         passer = drawn.get(answer.passer or "")
         if not passer or not shooter or passer.id == shooter.id or passer.side != shooter.side:
             return unsure
-        after = replace(after, track=passer.id, side=passer.side, to_track=shooter.id)
+        after = replace(
+            after,
+            side=passer.side,
+            track=passer.id,
+            number=_shirt(passer, event.side, event.track, event.number),
+            to_track=shooter.id,
+            to_number=_shirt(shooter, event.side, event.to_track, event.to_number),
+        )
     elif shooter:
-        after = replace(after, track=shooter.id, side=shooter.side)
+        after = replace(
+            after,
+            side=shooter.side,
+            track=shooter.id,
+            number=_shirt(shooter, event.side, event.track, event.number),
+        )
     elif event.type != "whistle":
         return unsure
-    if after.track != event.track:
-        after = replace(after, x=None, y=None)  # that was where the other player stood
     if event.type != "shot":
         # `passer` is unused: assists are worked out later from the pass before a make.
         return after

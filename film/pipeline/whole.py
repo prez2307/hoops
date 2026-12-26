@@ -16,9 +16,7 @@ from scipy.optimize import linear_sum_assignment
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from film.domain.checks import reconcile
 from film.domain.court import rim
-from film.domain.events import WEAK, find_events
 from film.domain.possessions import possessions
 from film.domain.types import Anchor, BallPoint, Event, Position, Possession, Side, Track
 from film.models.codex import LoggedEvent, Scoreboard
@@ -36,6 +34,7 @@ MANY = (
     10_000  # more tracks than a chunk ever has; a track's id is its chunk times this, and its own
 )
 EDGE_S = 0.7  # how far apart two chunks put one event at the edge between them
+PLACE_S = 0.5  # a player's place is taken from a position at most this far away in time
 SAME_FT, APART_FT = 1.5, 1.0  # on both sides of a chunk edge, and how much further anybody else is
 
 # --- What the steps leave for each other
@@ -231,8 +230,14 @@ def _one_log(chunks: dict[int, list[Logged]], start_s: float) -> list[Logged]:
 
 
 def _from_log(logged: Logged, tracks: list[Track], people: Mapping[int, list[Position]]) -> Event:
+    """What happened and who did it is Astra's word. The tracks only say whose circle that is."""
     said = logged.event
     side = cast(Side, SIDES[said.team] if said.team else "other")
+    worn = {track.number for track in tracks if track.side == side}
+
+    def shirt(number: str | None) -> str | None:
+        """A number Astra was not sure of, and that nobody on the team wears, was misread."""
+        return number if said.sure or number in worn else None
 
     def wearing(number: str | None) -> int | None:
         """The track with this shirt that is there at the time; None unless there is just one."""
@@ -246,20 +251,32 @@ def _from_log(logged: Logged, tracks: list[Track], people: Mapping[int, list[Pos
         return found[0] if len(found) == 1 else None
 
     shot = said.type == "shot"
+    number = shirt(said.player)
+    to_number = shirt(said.to_player) if said.type == "pass" else None
     return Event(
-        0,
-        logged.t,
-        said.type,
-        side,
-        wearing(said.player),
-        said.result if shot else None,
-        said.value if shot else None,
-        None,
-        None,
-        wearing(said.to_player) if said.type == "pass" else None,
-        0.8 if said.sure else WEAK,
-        "auto",
+        id=0,
+        t=logged.t,
+        type=said.type,
+        side=side,
+        track=wearing(number),
+        result=said.result if shot else None,
+        value=said.value if shot else None,
+        x=None,
+        y=None,
+        to_track=wearing(to_number),
+        confidence=0.8 if said.sure else 0.4,
+        status="auto",
+        number=number,
+        to_number=to_number,
     )
+
+
+def _placed(event: Event, people: Mapping[int, list[Position]]) -> Event:
+    """Where the player was at that moment."""
+    path = [] if event.track is None else people[event.track]
+    path = between(path, event.t - PLACE_S, event.t + PLACE_S)
+    near = min(path, key=lambda p: abs(p.t - event.t), default=None)
+    return replace(event, x=near.x, y=near.y) if near else event
 
 
 def _possessions(
@@ -315,9 +332,8 @@ def game(ctx: Context) -> bytes:
     stretches = []
     count = 0
     for (a, b), ended in _stretches(plays.live, chunks, failed, ctx.start_s):
-        rules = find_events(_cut(people, a, b), between(ball, a, b), tracks, RIMS)
         said = [_from_log(one, tracks, people) for one in logged if a <= one.t < b]
-        events = [replace(e, id=count + i) for i, e in enumerate(reconcile(rules, said), 1)]
+        events = [replace(e, id=count + i) for i, e in enumerate(said, 1)]
         count += len(events)
         stretch = Stretch(a, b, events)
         if not ended:
@@ -348,7 +364,7 @@ def replay(ctx: Context) -> bytes:
     plays: Plays = pickle.loads(ctx.read("plays"))
     ctx.save_events(
         [
-            {name: value for name, value in asdict(event).items() if name != "id"}
+            {k: v for k, v in asdict(_placed(event, whole.people)).items() if k != "id"}
             for stretch in stretches
             for event in stretch.events
         ]

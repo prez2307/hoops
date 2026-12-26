@@ -373,6 +373,7 @@ def test_a_fix_saves_the_old_and_the_new_value(world: World) -> None:
         "result": ("make", "make"),
         "x": (4.1, None),  # where the wrong player stood
         "y": (20.8, None),
+        "number": (None, None),
     }
     replay = world.client.get(f"/api/possessions/{possession}/replay").json()
     assert replay["events"][0]["track"] == 1
@@ -424,6 +425,21 @@ def test_another_player_brings_their_team_and_not_the_old_place(world: World) ->
     assert fix(track=1, x=5, y=6) == (1, "home", 5, 6)
     assert fix(track=None) == (None, "home", None, None)
     assert fix(track=7, side="home") == (7, "home", None, None)  # what the owner sends wins
+
+
+def test_another_player_does_not_keep_the_shirt_astra_read(world: World) -> None:
+    _, _, shot = play(world)
+    with Session(world.db) as session, session.begin():
+        event = session.get_one(db.Event, shot)
+        event.number, event.to_number = "30", "31"
+
+    def fix(**changes: Any) -> tuple[Any, ...]:
+        saved = world.client.put(f"/api/events/{shot}", json=changes).json()
+        return saved["number"], saved["to_number"]
+
+    assert fix(track=2, result="miss") == ("30", "31")  # the same player
+    assert fix(track=7) == (None, "31")
+    assert fix(to_track=1) == (None, None)
 
 
 @pytest.mark.parametrize(

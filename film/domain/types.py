@@ -59,7 +59,7 @@ class Event:
     t: float
     type: EventType
     side: Side
-    track: int | None
+    track: int | None  # whose circle it is, when that is known
     result: EventResult | None
     value: int | None
     x: float | None
@@ -67,6 +67,9 @@ class Event:
     to_track: int | None
     confidence: float
     status: EventStatus
+    # The shirts Astra read. They say who it was even when no circle carries that number.
+    number: str | None = None
+    to_number: str | None = None
 
 
 @dataclass(frozen=True)

@@ -30,8 +30,9 @@ def app_plays(result: dict[str, Any], clip_start: float) -> list[Play]:
         {
             **{k: e[k] for k in ("type", "side", "result", "value", "status")},
             "t": e["t"] + clip_start,
-            "by": number.get(e["track"]),
-            "to": number.get(e["to_track"]),
+            # Runs from before the shirts were kept on events have only the tracks.
+            "by": e.get("number") or number.get(e["track"]),
+            "to": e.get("to_number") or number.get(e["to_track"]),
         }
         for e in result["tables"]["events"]
         if e["game_id"] in games

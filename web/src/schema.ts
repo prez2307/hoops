@@ -192,6 +192,10 @@ export interface components {
             y: number | null;
             /** To Track */
             to_track: number | null;
+            /** Number */
+            number: string | null;
+            /** To Number */
+            to_number: string | null;
             /** Confidence */
             confidence: number | null;
             /**
@@ -343,6 +347,10 @@ export interface components {
             y: number | null;
             /** To Track */
             to_track: number | null;
+            /** Number */
+            number: string | null;
+            /** To Number */
+            to_number: string | null;
             /** Confidence */
             confidence: number | null;
             /**

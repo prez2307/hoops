@@ -183,6 +183,7 @@ class FakeAstra:
         self.silent: set[str] = set()  # what gets no answer
         self.down_for = 0  # questions still to go without an answer
         self.log_until = math.inf  # stretches that begin later are not written down
+        self.sure = False  # of what it writes down; what it is sure of gets no second look
         self.checks_limit: Exception | None = None  # raised once
         self.empty: set[int] = set()  # which looks, by their first moment, come back empty
 
@@ -261,7 +262,7 @@ class FakeAstra:
                 frame = min(range(len(times)), key=lambda i: abs(times[i] - t))
                 events.append(
                     {"frame": frame, "type": kind, "team": team, "player": player}
-                    | {"to_player": to, "result": result, "value": value, "sure": True}
+                    | {"to_player": to, "result": result, "value": value, "sure": self.sure}
                 )
         return {"events": events}, times
 

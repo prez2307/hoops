@@ -14,7 +14,7 @@ Where this section differs from the rest of the document, this section wins.
 | Sign-in | None, one team. Every record still carries its team | Clerk, many teams |
 | Finding players and ball | Two small RF-DETR models on the PC's AMD graphics, through ONNX Runtime and DirectML | Same models on rented cards |
 | Anchors, play log, second looks | Astra through Codex, on the ChatGPT plan | Astra through the API, or a cheaper model where it does as well |
-| Event rules, geometry, stats | Code | Same |
+| Geometry, possessions, stats | Code | Same |
 | Writing insights and packets | Claude through Claude Code | Claude API |
 
 The code is the same in both. Only the small wrappers for storage and models change.
@@ -28,7 +28,7 @@ The code is the same in both. Only the small wrappers for storage and models cha
 | **Motion between anchors**, 15 to 30 times a second | RF-DETR detector and tracker | Astra takes about 9 s a frame, far too slow for every frame |
 | Exact geometry: camera, court feet, ball height, jumps | Code | The published weak spot of Astra: its 3D reconstruction error is about 2.3 times a specialist's |
 | Contacts: bounces, rim, whistle | Code, from the soundtrack and the ball path | OpenAI's own demo used hit sounds to rebuild a tennis ball's 3D path |
-| What happened | Astra logs every possession, and code rules log it separately | Two independent answers. Where they differ, Astra looks again at more frames |
+| What happened, and who did it | Astra's log. Tracking gives the place and the paths | Scored on two unseen minutes: the log alone was right more often than the log joined with code rules, so the rules are gone. Where Astra was not sure, it looks again at more frames |
 | Every number in the stats | Code | Models do not count |
 
 **How anchors work.** Four full-size frames go in one request, 1.5 s apart, and requests overlap by one frame so identities carry on. Each anchor pulls the local tracks to the right player and settles swaps. Points Astra marks unsure count for less. Where players bunch up or a track breaks, extra anchors are requested at 0.3 s spacing. Requests run side by side.
@@ -238,9 +238,9 @@ All clips are sent at once, within the provider's rate limit. Using Astra for th
 
 ### Step 6. Combine
 - Match the video model's events to tracks by time (within 1.5 s), team, number and distance to the ball.
-- Both agree: accept. Only one saw it, or they differ: rewatch. Still unclear: send to Review.
+- Astra's log is the only source of plays (changed 2026-12-25). What it is sure of is accepted, with the shirt number it read, even when no circle carries that number. Unsure or incomplete: rewatch. Still unclear: send to Review.
 - **Where** comes from tracking. **What happened** comes from the video model.
-- **Shot value:** a free throw is 1. Otherwise location and the video model must agree on two or three. If the shot is within 3 ft of the line, or they differ, use the score change when it is readable, then a rewatch, then Review.
+- **Shot value:** Astra's log says one, two or three. When it does not or is not sure: a rewatch, then Review.
 - **Score check:** wherever the score is readable, the points must add up. A mismatch sends that stretch to Review. Videos with no visible score use the scorebook's quarter totals instead.
 - **Your fixes are stored separately and always win**, including after a step runs again.
 

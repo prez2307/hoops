@@ -7,24 +7,26 @@ type Side = Replay['offense']
 export const shirts = (side: Side) => (side === 'away' ? 'dark shirts' : side === 'home' ? 'light shirts' : 'team not known')
 export const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
-export function nameOf(players: Replay['players'], track: number | null, side: Side): string {
+/** `shirt` is the number Astra read in the video. It counts before the one of the circle. */
+export function nameOf(players: Replay['players'], track: number | null, side: Side, shirt: string | null = null): string {
   const player = players.find((p) => p.track === track)
   const on = player?.side ?? side
   const team = on === 'away' ? 'dark' : 'light'
-  if (!player?.number) return on === 'home' || on === 'away' ? `a ${team}-shirt player` : 'a player'
-  const twice = players.some((p) => p.number === player.number && p.side !== player.side)
-  return twice ? `${upper(team)} #${player.number}` : `#${player.number}`
+  const number = shirt ?? player?.number
+  if (!number) return on === 'home' || on === 'away' ? `a ${team}-shirt player` : 'a player'
+  const twice = players.some((p) => p.number === number && p.side !== on)
+  return twice ? `${upper(team)} #${number}` : `#${number}`
 }
 
 export function say(event: PlayEvent, players: Replay['players']): string {
-  const who = upper(nameOf(players, event.track, event.side))
+  const who = upper(nameOf(players, event.track, event.side, event.number))
   const shot = event.value === null ? 'a shot' : event.value === 1 ? 'a free throw' : `a ${event.value}-pointer`
   switch (event.type) {
     case 'shot':
       if (event.result === null) return `${who} shoots. We can't tell if it went in`
       return `${who} ${event.result === 'make' ? 'makes' : 'misses'} ${shot}`
     case 'pass':
-      return event.to_track === null ? `${who} passes` : `${who} passes to ${nameOf(players, event.to_track, event.side)}`
+      return event.to_track === null && event.to_number === null ? `${who} passes` : `${who} passes to ${nameOf(players, event.to_track, event.side, event.to_number)}`
     case 'steal':
       return `${who} steals it`
     case 'rebound':

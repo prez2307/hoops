@@ -410,7 +410,9 @@ def create_app(
                 if side is not None and side != event.side:
                     fields.setdefault("side", side)
                 if changes.track != event.track:
-                    fields = {"x": None, "y": None} | fields
+                    fields = {"x": None, "y": None, "number": None} | fields
+            if "to_track" in fields and changes.to_track != event.to_track:
+                fields["to_number"] = None
             for name, value in fields.items():
                 db.fix_event(session, event, name, value)
             return ReplayEvent.model_validate(event)

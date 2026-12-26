@@ -5,8 +5,7 @@ from itertools import pairwise
 
 import numpy as np
 
-from film.domain.events import find_events
-from film.domain.types import Box, Position, Track
+from film.domain.types import Box, Position
 from film.vision.camera import Lens, View, to_pixel
 from film.vision.track import (
     GRAVITY,
@@ -21,7 +20,6 @@ from film.vision.track import (
 )
 from tests.gym import look
 from tests.play import load
-from tests.test_events import RIMS, Ball
 
 Place = Callable[[float], tuple[float, float, float]]  # court x, y and feet off the floor
 
@@ -106,7 +104,7 @@ def test_jump_does_not_throw_a_player_backwards() -> None:
     assert all(p.on_floor == (jumper(p.t)[2] == 0) for p in track)
 
 
-def test_a_clean_jump_shot_stays_sure() -> None:
+def test_a_jump_shot_is_placed_where_he_jumped() -> None:
     def shooter(t: float) -> tuple[float, float, float]:
         s = t - 1  # up for 0.6 s, 1.45 ft high
         return 14, 25, max(0.0, GRAVITY / 2 * s * (0.6 - s))
@@ -118,11 +116,6 @@ def test_a_clean_jump_shot_stays_sure() -> None:
     # Straightening adds to the error, without counting how wrong the floor point was.
     ground = max(p.err_ft for p in track if p.on_floor)
     assert all(ground < p.err_ft <= ground + 2 for p in air)
-    people = {1: smooth(track)}
-    # He lets go at the top, at 1.3 s.
-    ball = Ball(people).hold(1, 1.4).shoot((5.25, 25.0, 10.0), make=True)
-    (shot,) = find_events(people, ball.points, [Track(1, "home", None, None)], RIMS)
-    assert (shot.type, shot.result, shot.value, shot.confidence) == ("shot", "make", 2, 0.8)
 
 
 def test_running_away_from_the_camera_is_not_a_jump() -> None:

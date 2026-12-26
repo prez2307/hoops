@@ -3,12 +3,12 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 
 import numpy as np
 import pytest
 
-from film.domain.events import find_events
-from film.domain.types import Anchor, AnchorPoint, BallPoint, Box, Position, Track
+from film.domain.types import Anchor, AnchorPoint, BallPoint, Box, Position
 from film.vision.ball import (
     BALL_R,
     GRAVITY,
@@ -112,11 +112,12 @@ class Play:
         assert set(self.candidates) <= {b.t for b in out}
         return out
 
-    def events(self, points: list[BallPoint]) -> list[tuple[str, int | None, str | None, bool]]:
-        sides = {1: "home", 2: "home", 3: "away"}
-        tracks = [Track(i, sides[i], None, None) for i in self.spots]  # type: ignore[arg-type]
-        found = find_events(self.people, points, tracks, RIMS)
-        return [(e.type, e.track, e.result, e.confidence > 0.5) for e in found]
+
+def story(points: list[BallPoint]) -> list[int | str]:
+    """Who had the ball and how it flew, in order. What is only a guess is left out."""
+    told = [b.state if b.holder is None else b.holder for b in points]
+    told = [one for one in told if one not in ("unknown", "loose")]
+    return [one for one, _ in groupby(told)]
 
 
 def ball(x: float, y: float, conf: float) -> Box:
@@ -272,10 +273,10 @@ def made() -> Play:
     )
 
 
-def test_a_made_shot_is_a_shot_whose_result_astra_has_to_give() -> None:
+def test_what_a_made_shot_does_after_the_rim_is_a_guess() -> None:
     play = made()
     points = play.run()
-    assert play.events(points)[0] == ("shot", 1, None, False)
+    assert story(points)[:2] == [1, "shot"]
     flight = [b for b in points if 1.05 < b.t < 2.0]
     assert all(b.state == "shot" and b.holder is None for b in flight)
     assert max(off(b, play.truth(b.t)) for b in flight) < 1.5
@@ -295,23 +296,23 @@ def test_a_whole_play_in_slow_motion() -> None:
         missed=0.25,
     )
     points = play.run(rate)
-    assert play.events(points)[0] == ("shot", 1, None, False)
+    assert story(points)[:2] == [1, "shot"]
     flight = [b for b in points if 1.05 < b.t * rate < 2.0]
     assert max(off(b, play.truth(b.t)) for b in flight) < 1.5
 
 
-def test_a_shot_nobody_saw_near_the_rim_has_no_result() -> None:
+def test_a_shot_nobody_saw_near_the_rim_is_a_guess_there() -> None:
     play = made()
     for t in play.candidates:
         if 1.7 < t < 3.0:
             play.candidates[t] = []
     points = play.run()
-    assert play.events(points)[0] == ("shot", 1, None, False)
+    assert story(points)[:2] == [1, "shot"]
     assert all(not b.seen and b.z is None for b in points if 1.75 < b.t < 2.95)
 
 
 @pytest.mark.parametrize("beyond", [-4.0, -2.0, 2.0, 4.0])
-def test_an_airball_in_line_with_the_rim_is_not_a_make(beyond: float) -> None:
+def test_an_airball_in_line_with_the_rim_is_one_shot(beyond: float) -> None:
     """In the picture it drops through the rim, but it is feet in front of it or behind it."""
     ray = np.array(LEFT) - CAM.position
     x, y, z = np.array(LEFT) + beyond * ray / np.linalg.norm(ray)
@@ -325,8 +326,7 @@ def test_an_airball_in_line_with_the_rim_is_not_a_make(beyond: float) -> None:
     )
     holder = made().holder
     play = Play(5.0, truth, SPOTS | {1: SHOOTER}, holder, marks=(0.1, 1.6, 4.6), missed=0.25)
-    shots = [e for e in play.events(play.run()) if e[0] == "shot"]
-    assert len(shots) == 1 and shots[0][2] != "make"
+    only_a_shot(play)
 
 
 def shot_then(end: float, hit: Point, seed: int = 5, missed: float = 0.25) -> Play:
@@ -359,27 +359,30 @@ def along_sight(feet: float, z: float = 10.0) -> Point:
     return float(x), float(y), z
 
 
-def nothing_sure_but_a_shot(play: Play) -> None:
-    found = play.events(play.run())
-    assert found[0][:2] == ("shot", 1), found
-    assert not any(sure for *_, sure in found), found
+def only_a_shot(play: Play) -> None:
+    """1 shot it, once, and no place is given as seen that is further off than it says."""
+    points = play.run()
+    told = story(points)
+    assert told[:2] == [1, "shot"] and told.count("shot") == 1, told
+    wrong = [b for b in points if b.seen and off(b, play.truth(b.t)) > 2 * b.err_ft + 1.5]
+    assert not wrong, wrong
 
 
 @pytest.mark.parametrize("seed", range(4))
 @pytest.mark.parametrize("edge", [-0.75, 0.75])
-def test_a_ball_killed_on_the_rims_edge_is_not_a_make(edge: float, seed: int) -> None:
+def test_a_ball_killed_on_the_rims_edge_is_one_shot(edge: float, seed: int) -> None:
     """It drops in line with the net, but in front of the rim or behind it."""
-    nothing_sure_but_a_shot(shot_then(2.1, along_sight(edge, 10.3), seed))
+    only_a_shot(shot_then(2.1, along_sight(edge, 10.3), seed))
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_a_ball_tipped_near_the_rim_is_not_a_make(seed: int) -> None:
+def test_a_ball_tipped_near_the_rim_is_one_shot(seed: int) -> None:
     x, y, z = along_sight(-1.5, 11.0)
-    nothing_sure_but_a_shot(shot_then(2.0, (x, y, z), seed))
+    only_a_shot(shot_then(2.0, (x, y, z), seed))
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_a_wide_airball_is_a_shot_and_not_a_steal(seed: int) -> None:
+def test_a_wide_airball_is_a_shot(seed: int) -> None:
     arc = thrown(HANDS, (9.0, 21.0, 10.0), 1.0, 2.1)
     down = next(t for t in np.arange(2.1, 4, 0.005) if arc(t)[2] <= 5.0)
     caught = arc(down)
@@ -391,87 +394,15 @@ def test_a_wide_airball_is_a_shot_and_not_a_steal(seed: int) -> None:
         return 1 if t < 1 else 3 if t > down else None
 
     play = Play(5.0, truth, spots, holder, marks, missed=0.25, seed=seed)
-    found = play.events(play.run())
-    assert found[0][:2] == ("shot", 1) and found[0][2] != "make"
-    assert "steal" not in [kind for kind, *_ in found]
-
-
-def test_an_airball_by_the_rim_is_left_to_astra() -> None:
-    arc = thrown(HANDS, (7.5, 29.0, 10.0), 1.0, 2.1)
-    down = next(t for t in np.arange(2.1, 4, 0.005) if arc(t)[2] <= 5.0)
-    x, y, _ = arc(down)
-    truth = pieces((1.0, made().truth), (down, arc), (9.0, still(x, y, 4.5)))
-    spots = SPOTS | {1: SHOOTER, 3: (x + 0.8, y + 0.5)}
-
-    def holder(t: float) -> int | None:
-        return 1 if t < 1 else 3 if t > down else None
-
-    for seed in range(4):
-        play = Play(5.0, truth, spots, holder, (0.1, 1.6, 3.1, 4.6), 0.25, seed=seed)
-        shot_event = play.events(play.run())[0]
-        assert shot_event[:2] == ("shot", 1)
-        assert shot_event[2:] in ((None, False), ("miss", False)), shot_event
-
-
-def quick_catch(seed: int) -> Play:
-    """A make from anywhere, in the hands of 3 at any height 0.1 to 0.6 s after the rim. He stands
-    in the camera's line; some finds are missing, and all of them for a while around the rim."""
-    rng = np.random.default_rng(seed)
-    turn, far = rng.uniform(-1.2, 0.9), rng.uniform(5, 26)
-    x, y = 5.25 + far * math.cos(turn), 25 + far * math.sin(turn)
-    hand = (x - 0.8 * math.cos(turn), y - 0.8 * math.sin(turn), rng.uniform(6.5, 8.5))
-    rim = 1.6 + 0.018 * far + rng.uniform(0, 0.2)
-    got = rim + rng.uniform(0.1, 0.6)
-    drop = thrown(LEFT, (*(LEFT[:2] + rng.normal(0, 0.3, 2)), 2.0), rim, rim + 0.6)
-    end = drop(got)
-    truth = pieces((1.0, still(*hand)), (rim, thrown(hand, LEFT, 1.0, rim)), (got, drop))
-    truth = pieces((got, truth), (9.0, still(end[0], end[1], max(end[2], 3.5))))
-    ray = np.array(LEFT[:2]) - CAM.position[:2]
-    beside = np.array(end[:2]) + rng.uniform(-3, 4) * ray / np.linalg.norm(ray)
-    spots = SPOTS | {1: (x, y), 3: (max(0.5, float(beside[0])), float(beside[1]))}
-
-    def holder(t: float) -> int | None:
-        return 1 if t < 1 else 3 if t > got else None
-
-    missed = rng.uniform(0.1, 0.5)
-    play = Play(4.0, truth, spots, holder, (0.1, 1.6, 3.1), missed, seed=seed)
-    hidden = rim - rng.uniform(0, 0.15), rim + rng.uniform(0, 0.3)
-    for t in play.candidates:
-        if hidden[0] < t < hidden[1]:
-            play.candidates[t] = []
-    return play
-
-
-def test_a_make_caught_soon_after_the_rim_never_has_a_sure_result() -> None:
-    # About 1 play in 1,300 went wrong before: 583 is one, and 601 if a flight may miss its end.
-    for seed in range(500, 650):
-        play = quick_catch(seed)
-        found = play.events(play.run())
-        assert not any(result and sure for _, _, result, sure in found), (seed, found)
+    assert story(play.run()) == [1, "shot", 3]
 
 
 def test_astra_naming_a_holder_while_the_shot_flies_does_not_end_it() -> None:
     play = made()
     play.anchors[1] = replace(play.anchors[1], holder="P3")  # the ball is high in the air
     points = play.run()
-    assert [e[:3] for e in play.events(points)] == [e[:3] for e in made().events(made().run())]
+    assert story(points) == story(made().run())
     assert all(b.holder is None for b in points if 1.1 < b.t < 2.0)
-
-
-def test_events_from_a_hold_astra_did_not_mark_are_unsure() -> None:
-    a, b, c = (19.0, 28.0, 4.5), (29.5, 13.0, 4.5), (13.0, 21.0, 4.5)
-    truth = pieces(
-        (0.8, still(*a)),
-        (1.4, thrown(a, b, 0.8, 1.4)),
-        (2.2, still(*b)),
-        (2.9, thrown(b, c, 2.2, 2.9)),
-        (9.0, still(*c)),
-    )
-    spots = SPOTS | {1: SHOOTER}
-    for seed in range(6):
-        play = Play(4.5, truth, spots, lambda t: 1 if t < 1 else 3, (0.3, 3.8), 0.1, seed=seed)
-        found = play.events(play.run())
-        assert found and not any(sure for *_, sure in found), found
 
 
 @pytest.mark.parametrize("seed", range(4))
@@ -489,11 +420,11 @@ def test_a_pass_along_the_line_of_sight_is_not_claimed_to_have_arrived(seed: int
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_a_dribble_with_half_the_finds_missing_is_no_event(seed: int) -> None:
+def test_a_dribble_with_half_the_finds_missing_stays_a_dribble(seed: int) -> None:
     play = dribbling()
     play = Play(3.0, play.truth, holder=lambda t: 1, marks=(0.2, 1.7), missed=0.5, seed=seed)
     points = play.run()
-    assert play.events(points) == []
+    assert story(points) == [1]
     assert all(b.holder == 1 for b in points if 0.2 <= b.t <= 1.7)
     low = [b.t for b in points if b.state == "dribble" and b.z == pytest.approx(BALL_R)]
     assert all(min(abs(t - at) for at in (0.4, 1.0, 1.6, 2.2, 2.8)) < 0.12 for t in low)
@@ -517,9 +448,7 @@ def test_a_miss_off_the_rim_and_its_rebound() -> None:
         missed=0.25,
     )
     points = play.run()
-    found = play.events(points)
-    assert [(kind, who) for kind, who, _, _ in found] == [("shot", 1), ("rebound", 3)]
-    assert found[0][2] != "make"
+    assert story(points) == [1, "shot", 3]
     flight = [b for b in points if 1.05 < b.t < 2.0]
     assert max(off(b, truth(b.t)) for b in flight) < 1.5
 
@@ -571,17 +500,17 @@ def guarded_dribbler(seed: int) -> Play:
 def test_a_guard_in_line_does_not_take_the_ball_from_a_dribbler() -> None:
     for seed in range(24):
         play = guarded_dribbler(seed)
-        found = play.events(play.run())
-        assert [e[:2] for e in found] == [("pass", 1)], (seed, found)
+        told = story(play.run())
+        assert told == [1, "pass", 2], (seed, told)
 
 
 @pytest.mark.parametrize("seed", range(6))
-def test_a_clear_skip_pass_is_sure(seed: int) -> None:
+def test_a_clear_skip_pass(seed: int) -> None:
     a, b = (14.0, 40.0, 5.0), (26.0, 8.0, 5.0)
     truth = pieces((1.0, still(*a)), (2.1, thrown(a, b, 1.0, 2.1)), (9.0, still(*b)))
     spots = {1: (13.5, 40.5), 2: (26.5, 7.5)}
     play = Play(3.5, truth, spots, lambda t: 1 if t < 1 else 2, (0.4, 2.7), 0.25, seed=seed)
-    assert play.events(play.run()) == [("pass", 1, None, True)]
+    assert story(play.run()) == [1, "pass", 2]
 
 
 @pytest.mark.parametrize("seed", range(6))
@@ -615,13 +544,13 @@ def test_a_pass_ends_in_the_other_players_hands() -> None:
     truth = pieces((1.0, still(*a)), (1.6, thrown(a, b, 1.0, 1.6)), (9.0, still(*b)))
     play = Play(3.0, truth, holder=lambda t: 1 if t < 1 else 2, marks=(0.4, 1.9), missed=0.25)
     points = play.run()
-    assert play.events(points) == [("pass", 1, None, True)]
+    assert story(points) == [1, "pass", 2]
     assert max(off(p, truth(p.t)) for p in points if p.state == "pass") < 3.0
     assert any(p.state == "pass" for p in points)
 
 
 def test_the_hand_traced_play_keeps_its_shooter_and_rebounder() -> None:
-    people, traced, tracks, rims = load("hazen_352.json")
+    people, traced, _, rims = load("hazen_352.json")
     times = [b.t for b in traced]
 
     def truth(t: float) -> Point:
@@ -641,10 +570,8 @@ def test_the_hand_traced_play_keeps_its_shooter_and_rebounder() -> None:
         who = min(traced, key=lambda b: abs(b.t - t)).holder
         anchors.append(Anchor(view.t, players, seen_at(view, truth(view.t)), f"P{who}"))
     points = ball_track(play.candidates, anchors, people, rims, play.views)
-    events = find_events(people, points, tracks, rims)
-    assert [(e.type, e.track) for e in events] == [("shot", 1), ("rebound", 7)]
-    # The traced ball rattles on the rim without following gravity, so nothing is claimed.
-    assert events[0].result is None
+    told = story(points)
+    assert told[told.index("shot") - 1] == 1 and told[-1] == 7
 
 
 def bounce_height(t: float) -> float:

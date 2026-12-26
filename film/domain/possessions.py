@@ -6,6 +6,7 @@ from film.domain.types import BallPoint, Event, Position, Possession, Side
 
 _OTHER: dict[Side, Side] = {"home": "away", "away": "home"}
 _TRAIL_S = 1.0  # ball seen this long after the last change starts a possession of its own
+_RELEASE_S = 1.0  # Astra may write a shot down this long before the ball leaves the hand
 _REPEAT_S = 1.5  # a turnover this soon after a steal is the same loss, logged late
 
 
@@ -15,6 +16,7 @@ def possessions(
     """Unchecked (needs_review) events are listed but decide nothing."""
     times = sorted(b.t for b in ball) or sorted(p.t for rows in people.values() for p in rows)
     held = sorted(b.t for b in ball if b.holder is not None)
+    air = sorted(b.t for b in ball if b.holder is None)
     out: list[Possession] = []
     offense: Side | None = None
     start = times[0] if times else 0.0
@@ -67,7 +69,8 @@ def possessions(
         last = max(last, e.t)
         if e.type == "shot":
             result = "make" if result == "make" else e.result
-            freed = next((t for t in held if t > e.t), times[-1] if times else e.t)
+            let_go = next((t for t in air if e.t < t <= e.t + _RELEASE_S), e.t)
+            freed = next((t for t in held if t > let_go), times[-1] if times else e.t)
             # A free throw may be followed by another, so it never ends the possession itself.
             if e.result == "make" and e.value != 1:
                 scored, next_up = e.side, _OTHER[e.side]
