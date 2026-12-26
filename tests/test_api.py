@@ -1,6 +1,7 @@
 """The web app's API: uploads that resume, exact video ranges, fixes, and who may ask."""
 
 import errno
+import json
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -283,6 +284,26 @@ def test_replay_has_everyone_the_ball_and_the_events(world: World) -> None:
     assert gone[4:] == [False, None, None]
     assert replay["ball"][18] == [1.75, 4.14, 20.75, 7.4, "shot", None, False]
     assert [e["id"] for e in replay["events"]] == [shot]
+
+
+def test_a_replay_saved_by_an_older_version_still_opens(world: World) -> None:
+    game, possession, shot = play(world)
+    key = replay_key(game, possession)
+    saved = json.loads(world.store.get(key)) | {"events": [{"id": 1, "t": 1.0}]}
+    world.store.put(key, json.dumps(saved).encode())
+    answer = world.client.get(f"/api/possessions/{possession}/replay").json()
+    assert [e["id"] for e in answer["events"]] == [shot]
+
+
+def test_the_stats_leave_out_what_is_unsure_until_it_is_fixed(world: World) -> None:
+    game, possession, shot = play(world)
+    path = f"/api/games/{game}/stats"
+    before = world.client.get(path).json()
+    assert (before["to_check"], before["plays"], before["teams"][0]["points"]) == (1, [], 0)
+    world.client.put(f"/api/events/{shot}", json={"result": "make"})
+    after = world.client.get(path).json()
+    assert (after["to_check"], after["teams"][0]["points"]) == (0, 2)
+    assert [(p["possession_id"], p["zone"]) for p in after["plays"]] == [(possession, "paint")]
 
 
 def test_replay_is_cut_to_the_possession(world: World) -> None:

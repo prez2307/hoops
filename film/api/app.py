@@ -24,6 +24,9 @@ from sqlalchemy.orm import Session
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from film.api.links import NO_ROOM, Fetch, Links, Problem
+from film.domain import stats as counting
+from film.domain.court import Zone
 from film.domain.types import EventResult, Side
 from film.pipeline import db
 from film.pipeline.quick import Quick, quick_key, quick_views
@@ -34,7 +37,7 @@ from film.pipeline.store import LocalStore, Store
 HOST = "127.0.0.1"
 PORT = 8000
 PIECE = 8 * 1024 * 1024
-NO_ROOM = "There isn't enough free space on this computer."
+NOT_A_VIDEO = "This file isn't a video we can read."
 LAST_STEP = "replay"  # a game is ready when this pipeline step and all others have finished
 WEB = Path(__file__).parents[2] / "web" / "dist"
 
@@ -84,6 +87,26 @@ class PossessionSummary(BaseModel):
     result: str | None
     # A first drawing, without names, passes and shots. Its id is one of the game's quick drawings.
     quick: bool = False
+
+
+class Play(EventToCheck):
+    """A play that counts in the stats. Its numbers are the shirts, wherever they were read."""
+
+    zone: Zone | None
+    assist: str | None
+
+
+class GameStats(BaseModel):
+    teams: list[counting.TeamLine]
+    plays: list[Play]
+    findings: list[counting.Finding]
+    to_check: int
+
+
+class Link(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: Annotated[str, Field(min_length=1, max_length=4000)]
 
 
 class EventFix(BaseModel):
@@ -286,16 +309,51 @@ def create_app(
                     return UploadState(received=received, game_id=None)
                 if not _is_video(part):
                     part.unlink()
-                    raise HTTPException(422, "This file isn't a video we can read.")
+                    raise HTTPException(422, NOT_A_VIDEO)
                 os.replace(part, video)
-            with Session(engine) as session, session.begin():
-                game = db.Game(team_id=team_id, video=key)
-                session.add(game)
-                session.flush()
-                store.put(f"games/{game.id}/upload.json", json.dumps({"name": name}).encode())
-                game_id = game.id
+            game_id = new_game(key, name)
         start(game_id)
         return UploadState(received=size, game_id=game_id)
+
+    def new_game(key: str, name: str) -> int:
+        with Session(engine) as session, session.begin():
+            game = db.Game(team_id=team_id, video=key)
+            session.add(game)
+            session.flush()
+            store.put(f"games/{game.id}/upload.json", json.dumps({"name": name}).encode())
+            return game.id
+
+    def fetched(part: Path, digest: str, name: str) -> None:
+        if not _is_video(part):
+            raise Problem(NOT_A_VIDEO)
+        key = f"videos/{digest[:32]}"
+        with uploading:
+            with Session(engine) as session:
+                here = select(db.Game.id).where(db.Game.video == key, db.Game.team_id == team_id)
+                if session.scalar(here) is not None:
+                    return  # the same video from another link
+            video = store.path(key)
+            video.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(part, video)
+            game_id = new_game(key, name)
+        start(game_id)
+
+    links = Links(store.path("uploads"), fetched)
+
+    @app.get("/api/links")
+    def fetching() -> list[Fetch]:
+        return links.all()
+
+    @app.post("/api/links")
+    def add_link(link: Link) -> Fetch:
+        try:
+            return links.add(link.url.strip())
+        except Problem as problem:
+            raise HTTPException(422, str(problem)) from None
+
+    @app.delete("/api/links/{link_id}", status_code=204)
+    def put_away(link_id: int) -> None:
+        links.remove(link_id)
 
     @app.post("/api/games")
     async def upload(
@@ -336,6 +394,34 @@ def create_app(
                     )
                     for e in session.scalars(doubtful.order_by(db.Event.t, db.Event.id))
                 ],
+            )
+
+    @app.get("/api/games/{game_id}/stats")
+    def game_stats(game_id: int) -> GameStats:
+        with Session(engine) as session:
+            one(session, db.Game, game_id)
+            rows = possessions_of(session, game_id)
+            tracks = select(db.Track.track, db.Track.number).where(db.Track.game_id == game_id)
+            shirts = {track: number for track, number in session.execute(tracks)}
+            pairs = select(db.Event.id, db.Event.possession_id).where(db.Event.game_id == game_id)
+            known = {event_id: play_id for event_id, play_id in session.execute(pairs)}
+            found = counting.stats(
+                db.load_events(session, game_id), shirts, [p.offense for p in rows]
+            )
+            return GameStats(
+                teams=found.teams,
+                plays=[
+                    Play(
+                        **ReplayEvent.model_validate(p.event).model_dump()
+                        | {"number": p.number, "to_number": p.to_number},
+                        possession_id=_possession_of(known[p.event.id], p.event.t, rows),
+                        zone=p.zone,
+                        assist=p.assist,
+                    )
+                    for p in found.plays
+                ],
+                findings=found.findings,
+                to_check=found.to_check,
             )
 
     @app.get("/api/games/{game_id}/video", response_class=FileResponse)
@@ -390,8 +476,8 @@ def create_app(
                 for e in db.load_events(session, row.game_id)
                 if _possession_of(known[e.id], e.t, plays) == row.id
             ]
-            saved = Replay.model_validate_json(store.get(key))
-            return saved.model_copy(update={"events": mine})
+            # Replaced before it is checked: an older version may have saved its events differently.
+            return Replay.model_validate(json.loads(store.get(key)) | {"events": mine})
 
     @app.put("/api/events/{event_id}")
     def fix(event_id: int, changes: EventFix) -> ReplayEvent:

@@ -88,3 +88,53 @@ summary{cursor:pointer;color:var(--soft);width:max-content}
 .choices button{border:1px solid var(--edge);border-radius:7px;padding:9px;font-weight:600}
 .choices button[aria-pressed=true]{background:var(--red);border-color:var(--red);color:#fff}
 .acts{display:flex;gap:12px;align-items:center}
+/* adding a link */
+.paste{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;margin:18px 0 8px}
+.paste label{grid-column:1/-1;font-weight:600}
+.paste input{font:inherit;color:inherit;padding:10px 14px;border:1px solid var(--edge);border-radius:7px;width:100%}
+.how ol{margin:8px 0;padding-left:22px}
+/* stats and shots */
+.after{margin-top:12px}
+.gap{margin-top:34px}
+h3{font-size:15px;margin:0 0 2px;font-weight:600}
+table{border-collapse:collapse;width:100%}
+th,td{padding:9px 12px 9px 0;text-align:right;border-bottom:1px solid var(--line);font-weight:400}
+th:first-child,.zones th:last-child,.zones td:last-child{text-align:left}
+thead th{color:var(--soft);font-size:13px}
+tfoot th,tfoot td{font-weight:600;border-bottom:0}
+abbr{text-decoration:none}
+.score{display:flex;gap:44px;align-items:flex-end;margin-bottom:28px}
+.score b{display:block;font-size:56px;line-height:1;color:var(--c);font-weight:700}
+.score .notes{margin-left:auto;text-align:right}
+.twocol{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:56px;margin-top:18px}
+.finding{padding:0 0 14px;margin-bottom:14px;border-bottom:1px solid var(--line)}
+.box{margin-top:36px}
+.half{width:100%;display:block}
+.half.turns{cursor:grab;touch-action:none}
+.half [role=button]{cursor:pointer;outline:none}
+.half .ring{fill:transparent;stroke:none}
+.half [role=button]:focus-visible .ring{stroke:#2f7de1;stroke-width:3}
+.range{position:relative;height:9px;border-radius:5px;background:var(--shade);margin-bottom:3px}
+.range i{position:absolute;inset-block:0;border-radius:5px;opacity:.4}
+.range b{position:absolute;top:-4px;height:17px;width:4px;margin-left:-2px;border-radius:2px}
+.zones td:last-child{width:45%;padding-right:0;padding-left:22px;font-size:13px}
+.zones th:last-child{padding-left:22px}
+.plays{list-style:none;margin:0;padding:4px;max-height:520px;overflow-y:auto}
+.plays button{display:grid;grid-template-columns:52px 1fr;width:100%;text-align:left;padding:8px 10px;border-radius:7px}
+.plays button[aria-current]{background:var(--shade);font-weight:600}
+.plays .num{color:var(--soft)}
+.shots{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 170px;gap:30px}
+.who{display:flex;flex-direction:column}
+.who button{display:flex;justify-content:space-between;padding:6px 10px 6px 22px;border-radius:7px;color:var(--soft)}
+.who .team{padding-left:10px;margin-top:6px;color:var(--ink)}
+.who button[aria-pressed=true]{background:var(--shade);color:var(--ink);font-weight:600}
+.line{position:relative;height:36px;margin:22px 10px 0}
+.line::before{content:"";position:absolute;inset:17px -10px auto;border-top:2px solid var(--line)}
+.line button{position:absolute;top:10px;width:16px;height:16px;margin-left:-8px;border-radius:50%;border:3px solid}
+.line button[aria-pressed=true]{outline:3px solid var(--ink);outline-offset:3px}
+.ends{display:flex;justify-content:space-between}
+.foot{display:flex;justify-content:space-between;align-items:flex-end;margin:18px 0 10px}
+.foot dl{display:flex;gap:40px;margin:0}
+.foot dl div{display:flex;flex-direction:column-reverse}
+.foot dt{color:var(--soft);font-size:13px}
+.foot dd{margin:0;font-size:25px;font-weight:700}

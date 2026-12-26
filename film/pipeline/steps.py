@@ -363,5 +363,5 @@ STEPS: list[Step] = [
     Step("track", 3, ("detect", "camera", "anchors"), True, _track),
     Step("game", 4, ("plays", "track", "log"), False, game, also=roster),
     Step("checks", 3, ("game", "camera"), False, checks, lane="astra", also=check_words),
-    Step("replay", 2, ("plays", "game", "checks"), False, replay),
+    Step("replay", 3, ("plays", "game", "checks"), False, replay),
 ]

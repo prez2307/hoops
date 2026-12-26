@@ -104,6 +104,7 @@ class Track(GameRow):
     __tablename__ = "tracks"
     track: Mapped[int]
     side: Mapped[str | None]
+    number: Mapped[str | None]
     player_id: Mapped[int | None] = mapped_column(ForeignKey("players.id", ondelete="SET NULL"))
     confidence: Mapped[float | None]
 

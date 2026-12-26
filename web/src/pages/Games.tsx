@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { sendGame, type Game } from '../api'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { addLink, putAwayLink, sendGame, useApi, type Game, type Link } from '../api'
 import { didNotWork, gameName, plays, readySoFar, stepName, waitingFor } from '../words'
 
 type Upload = { id: number; name: string; size: number; received: number; stalled: boolean; error?: string }
@@ -58,12 +58,72 @@ function status(game: Game): string {
   return `${now ? stepName(now.step) + part : 'Working on it'}. ${readySoFar(game)}`
 }
 
-export function Games({ games, error, uploads }: { games?: Game[]; error?: string; uploads: ReturnType<typeof useUploads> }) {
+/** A box for the link, and the downloads under way. The app fetches the file, so the page can be closed. */
+function Links({ onAdded }: { onAdded: () => void }) {
+  const [url, setUrl] = useState('')
+  const [problem, setProblem] = useState('')
+  const { data = [], reload } = useApi<Link[]>('/api/links', (all) => all.some((l) => !l.error))
+  const busy = data.filter((l) => !l.error).length
+  const before = useRef(busy)
+  useEffect(() => {
+    if (busy < before.current) onAdded()
+    before.current = busy
+  }, [busy]) // eslint-disable-line react-hooks/exhaustive-deps
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    setProblem('')
+    addLink(url).then(
+      () => {
+        setUrl('')
+        reload()
+      },
+      (p: Error) => setProblem(p instanceof TypeError ? "The app isn't answering. Is it still running?" : p.message),
+    )
+  }
+  return (
+    <>
+      <form className="paste" onSubmit={add}>
+        <label htmlFor="link">Paste the download link from Hudl</label>
+        <input id="link" type="url" required placeholder="https://" value={url} onChange={(e) => setUrl(e.target.value)} />
+        <button className="btn main">Add game</button>
+      </form>
+      {problem && <p className="unsure" role="alert">{problem}</p>}
+      <details className="how">
+        <summary>Where do I find the link?</summary>
+        <ol>
+          <li>In Hudl, open Library and choose the game. You need to be a coach or an administrator there.</li>
+          <li>Choose the three dots, then Download.</li>
+          <li>Hudl emails you a link. Copy it and paste it above.</li>
+        </ol>
+        <p>A link to any other video file works too.</p>
+      </details>
+      {data.length > 0 && (
+        <ul className="list">
+          {data.map((l) => (
+            <li key={l.id}>
+              <div>
+                <h2>{l.name}</h2>
+                <p className={l.error ? 'unsure' : 'soft'} role={l.error ? 'alert' : undefined}>
+                  {l.error ?? (l.size ? `Getting the video, ${Math.floor((100 * l.received) / l.size)}%` : `Getting the video, ${Math.round(l.received / 1e6)} MB so far`)}
+                </p>
+              </div>
+              <div className="acts">{l.error && <button className="btn" onClick={() => putAwayLink(l.id).then(reload)}>Remove</button>}</div>
+              {!l.error && <progress max={l.size ?? undefined} value={l.size ? l.received : undefined} aria-label={`Getting ${l.name}`} />}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  )
+}
+
+export function Games({ games, error, uploads, onAdded }: { games?: Game[]; error?: string; uploads: ReturnType<typeof useUploads>; onAdded: () => void }) {
   const { add, over } = uploads
   return (
     <>
       <h1>Games</h1>
-      <p className="soft">Add a game video. That's all you need to do: the replays are made by themselves.</p>
+      <p className="soft">Add a game. The replay, shots and stats are made by themselves.</p>
+      <Links onAdded={onAdded} />
       <label className={over ? 'drop over' : 'drop'}>
         <input
           type="file"
@@ -74,7 +134,7 @@ export function Games({ games, error, uploads }: { games?: Game[]; error?: strin
             e.target.value = ''
           }}
         />
-        <b>Drop a game video here</b>
+        <b>Or drop a game video here</b>
         <span className="soft">or click to choose one</span>
       </label>
       {error && <p className="unsure" role="alert">{error}</p>}
@@ -111,6 +171,7 @@ export function Games({ games, error, uploads }: { games?: Game[]; error?: strin
               </div>
               <div className="acts">
                 {game.to_check > 0 && <a className="link" href={`#/review/${game.id}`}>Check {plays(game.to_check)}</a>}
+                {game.possessions > 0 && <a className="btn" href={`#/stats/${game.id}`}>See the stats</a>}
                 {game.possessions + game.quick > 0 && <a className="btn main" href={`#/replay/${game.id}`}>Watch the replay</a>}
               </div>
               {game.steps.length > 0 && game.state !== 'ready' && (

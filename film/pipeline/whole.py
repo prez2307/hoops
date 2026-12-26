@@ -419,6 +419,7 @@ def _save_tracks(session: Session, ctx: Context, whole: Whole) -> None:
             game_id=ctx.game_id,
             track=track.id,
             side=track.side,
+            number=track.number,
             player_id=track.player_id,
         )
         for track in whole.tracks

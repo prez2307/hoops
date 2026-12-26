@@ -61,14 +61,30 @@ const arc = (x: number, y: number, r: number, from: number, to: number, n = 40):
   })
 const circle = (x: number, y: number, r: number) => arc(x, y, r, 0, 2 * Math.PI)
 
-/** The painted lines. The lanes are filled. */
-export function floor(view: View): { d: string; filled: boolean }[] {
+/** Half the court with the basket at the top, for shots. */
+export function halfView(top: boolean, turn = { yaw: 0, tilt: 0 }): View {
+  const pitch = top ? Math.PI / 2 : Math.max(0.3, Math.min(Math.PI / 2, 0.75 + turn.tilt))
+  return { x: 21, y: 25, yaw: Math.PI / 2 + (top ? 0 : turn.yaw - 0.35), pitch, scale: top ? 10.2 : 8.4, cy: top ? 240 : 265 }
+}
+
+/** From the shooter's hands to the rim. The height in between is only drawn that way, not measured. */
+export function shotArc(view: View, x: number, y: number): string {
+  const rise = 3 + 0.25 * Math.hypot(x - 5.25, y - 25)
+  return line(view, Array.from({ length: 25 }, (_, i) => {
+    const u = i / 24
+    return [x + (5.25 - x) * u, y + (25 - y) * u, 7 + (RIM_Z - 7) * u + 4 * rise * u * (1 - u)] as const
+  }))
+}
+
+/** The painted lines, of the left half only if asked. The lanes are filled. */
+export function floor(view: View, half = false): { d: string; filled: boolean }[] {
+  const far = half ? 42 : 84
   const lines = [
-    { d: line(view, [[0, 0], [84, 0], [84, 50], [0, 50]], true), filled: false },
+    { d: line(view, [[0, 0], [far, 0], [far, 50], [0, 50]], true), filled: false },
     { d: line(view, [[42, 0], [42, 50]]), filled: false },
-    { d: line(view, circle(42, 25, 6), true), filled: false },
+    { d: line(view, half ? arc(42, 25, 6, Math.PI / 2, 1.5 * Math.PI) : circle(42, 25, 6), !half), filled: false },
   ]
-  for (const end of [(x: number) => x, (x: number) => 84 - x]) {
+  for (const end of [(x: number) => x, (x: number) => 84 - x].slice(0, half ? 1 : 2)) {
     const place = (points: [number, number][]) => points.map(([x, y]) => [end(x), y] as const)
     const three = arc(5.25, 25, 19.75, -Math.PI / 2, Math.PI / 2)
     lines.push(

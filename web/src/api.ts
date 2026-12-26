@@ -9,6 +9,9 @@ export type Possession = Schemas['PossessionSummary']
 export type Replay = Schemas['Replay']
 export type PlayEvent = Schemas['ReplayEvent']
 export type EventToCheck = Schemas['EventToCheck']
+export type GameStats = Schemas['GameStats']
+export type StatPlay = Schemas['Play']
+export type Link = Schemas['Fetch']
 export type Fix = Partial<Schemas['EventFix']>
 
 const PIECE = 8 * 1024 * 1024
@@ -28,7 +31,7 @@ export class Refused extends Error {
 
 export const videoUrl = (game: number) => `/api/games/${game}/video`
 
-export const replayPath = (game: number, play: Possession) =>
+export const replayPath = (game: number, play: Pick<Possession, 'id' | 'quick'>) =>
   play.quick ? `/api/games/${game}/quick/${play.id}/replay` : `/api/possessions/${play.id}/replay`
 
 export const saveFix = (event: number, fix: Fix) =>
@@ -37,6 +40,13 @@ export const saveFix = (event: number, fix: Fix) =>
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(fix),
   }).then((answer) => read<PlayEvent>(answer))
+
+export const addLink = (url: string) =>
+  fetch('/api/links', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) }).then((answer) =>
+    read<Link>(answer),
+  )
+
+export const putAwayLink = (id: number) => fetch(`/api/links/${id}`, { method: 'DELETE' })
 
 /** Data for a path, asked for again on failure, and every few seconds while `watch` is true. */
 export function useApi<T>(path: string | null, watch: (data: T) => boolean = () => false) {

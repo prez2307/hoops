@@ -4,6 +4,41 @@
  */
 
 export interface paths {
+    "/api/links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetching */
+        get: operations["fetching_api_links_get"];
+        put?: never;
+        /** Add Link */
+        post: operations["add_link_api_links_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/links/{link_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Put Away */
+        delete: operations["put_away_api_links__link_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/games": {
         parameters: {
             query?: never;
@@ -34,6 +69,23 @@ export interface paths {
         };
         /** Game */
         get: operations["game_api_games__game_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/games/{game_id}/stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Game Stats */
+        get: operations["game_stats_api_games__game_id__stats_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -206,6 +258,31 @@ export interface components {
             /** Possession Id */
             possession_id: number | null;
         };
+        /** Fetch */
+        Fetch: {
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /**
+             * Received
+             * @default 0
+             */
+            received: number;
+            /** Size */
+            size?: number | null;
+            /** Error */
+            error?: string | null;
+        };
+        /** Finding */
+        Finding: {
+            /** Title */
+            title: string;
+            /** Text */
+            text: string;
+            /** Events */
+            events: number[];
+        };
         /** GameDetail */
         GameDetail: {
             /** Id */
@@ -240,6 +317,17 @@ export interface components {
             to_check: number;
             /** Review */
             review: components["schemas"]["EventToCheck"][];
+        };
+        /** GameStats */
+        GameStats: {
+            /** Teams */
+            teams: components["schemas"]["TeamLine"][];
+            /** Plays */
+            plays: components["schemas"]["Play"][];
+            /** Findings */
+            findings: components["schemas"]["Finding"][];
+            /** To Check */
+            to_check: number;
         };
         /** GameSummary */
         GameSummary: {
@@ -278,6 +366,119 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** Link */
+        Link: {
+            /** Url */
+            url: string;
+        };
+        /**
+         * Play
+         * @description A play that counts in the stats. Its numbers are the shirts, wherever they were read.
+         */
+        Play: {
+            /** Id */
+            id: number;
+            /** T */
+            t: number;
+            /** Type */
+            type: ("pass" | "steal" | "shot" | "rebound" | "turnover" | "whistle") | "none";
+            /** Side */
+            side: ("home" | "away" | "ref" | "other") | null;
+            /** Track */
+            track: number | null;
+            /** Result */
+            result: ("make" | "miss") | null;
+            /** Value */
+            value: number | null;
+            /** X */
+            x: number | null;
+            /** Y */
+            y: number | null;
+            /** To Track */
+            to_track: number | null;
+            /** Number */
+            number: string | null;
+            /** To Number */
+            to_number: string | null;
+            /** Confidence */
+            confidence: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "auto" | "rewatched" | "needs_review" | "fixed";
+            /** Possession Id */
+            possession_id: number | null;
+            /** Zone */
+            zone: ("rim" | "paint" | "midrange" | "corner3" | "arc3") | null;
+            /** Assist */
+            assist: string | null;
+        };
+        /** PlayerLine */
+        PlayerLine: {
+            /**
+             * Points
+             * @default 0
+             */
+            points: number;
+            /**
+             * Fg
+             * @default 0
+             */
+            fg: number;
+            /**
+             * Fg Tried
+             * @default 0
+             */
+            fg_tried: number;
+            /**
+             * Threes
+             * @default 0
+             */
+            threes: number;
+            /**
+             * Threes Tried
+             * @default 0
+             */
+            threes_tried: number;
+            /**
+             * Ft
+             * @default 0
+             */
+            ft: number;
+            /**
+             * Ft Tried
+             * @default 0
+             */
+            ft_tried: number;
+            /**
+             * Off Rebounds
+             * @default 0
+             */
+            off_rebounds: number;
+            /**
+             * Def Rebounds
+             * @default 0
+             */
+            def_rebounds: number;
+            /**
+             * Assists
+             * @default 0
+             */
+            assists: number;
+            /**
+             * Steals
+             * @default 0
+             */
+            steals: number;
+            /**
+             * Turnovers
+             * @default 0
+             */
+            turnovers: number;
+            /** Number */
+            number: string | null;
         };
         /** PossessionSummary */
         PossessionSummary: {
@@ -392,6 +593,78 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** TeamLine */
+        TeamLine: {
+            /**
+             * Points
+             * @default 0
+             */
+            points: number;
+            /**
+             * Fg
+             * @default 0
+             */
+            fg: number;
+            /**
+             * Fg Tried
+             * @default 0
+             */
+            fg_tried: number;
+            /**
+             * Threes
+             * @default 0
+             */
+            threes: number;
+            /**
+             * Threes Tried
+             * @default 0
+             */
+            threes_tried: number;
+            /**
+             * Ft
+             * @default 0
+             */
+            ft: number;
+            /**
+             * Ft Tried
+             * @default 0
+             */
+            ft_tried: number;
+            /**
+             * Off Rebounds
+             * @default 0
+             */
+            off_rebounds: number;
+            /**
+             * Def Rebounds
+             * @default 0
+             */
+            def_rebounds: number;
+            /**
+             * Assists
+             * @default 0
+             */
+            assists: number;
+            /**
+             * Steals
+             * @default 0
+             */
+            steals: number;
+            /**
+             * Turnovers
+             * @default 0
+             */
+            turnovers: number;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "home" | "away" | "ref" | "other";
+            /** Possessions */
+            possessions: number;
+            /** Players */
+            players: components["schemas"]["PlayerLine"][];
+        };
         /** UploadState */
         UploadState: {
             /** Received */
@@ -421,6 +694,88 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    fetching_api_links_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Fetch"][];
+                };
+            };
+        };
+    };
+    add_link_api_links_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Link"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Fetch"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_away_api_links__link_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                link_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     games_api_games_get: {
         parameters: {
             query?: never;
@@ -493,6 +848,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GameDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    game_stats_api_games__game_id__stats_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GameStats"];
                 };
             };
             /** @description Validation Error */
