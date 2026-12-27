@@ -7,6 +7,8 @@ does the geometry and the arithmetic.
 
 What is not certain is stored and shown as not certain.
 
+Taking over the work? Read [HANDOFF.md](HANDOFF.md).
+
 ## Set up on Windows 11
 
 ```
@@ -24,7 +26,7 @@ instead of the ChatGPT plan.
 uv run python -m film serve
 ```
 
-Open <http://127.0.0.1:8000> and add a video. Nothing else is needed. The first plays appear once
+Open <http://127.0.0.1:8000> and add a video, from a file or a link. Nothing else is needed. The first plays appear once
 three 30-second chunks are done, and more follow while the rest is worked on.
 
 - Ctrl-C stops it at any time. The next start carries on, and redoes only what was in hand.
